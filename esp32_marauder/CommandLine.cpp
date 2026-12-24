@@ -1,4 +1,10 @@
 #include "CommandLine.h"
+#include "SdStreamProtocol.h"
+#include "BlerpCheck.h"
+#include "mbedtls/base64.h"
+#ifdef HAS_DIRECT_UPLOAD
+#include "WardrivePlatformStats.h"
+#endif
 
 // GCOVR_EXCL_START -- serial protocol output depends on Arduino Serial.
 namespace {
@@ -282,6 +288,9 @@ void CommandLine::runCommand(String input) {
     Serial.println(HELP_REBOOT_CMD);
     Serial.println(HELP_UPDATE_CMD_A);
     Serial.println(HELP_LS_CMD);
+    #ifdef HAS_SD
+      Serial.println(HELP_SD_STREAM_CMD);
+    #endif
     // GCOVR_EXCL_START -- hardware-only command help entry.
     Serial.println(HELP_PROTOCOL_INFO_CMD);
     #ifdef HAS_SD
@@ -356,6 +365,7 @@ void CommandLine::runCommand(String input) {
     Serial.println(HELP_ADD_CMD_A);
     Serial.println(HELP_ADD_CMD_B);
     Serial.println(HELP_UPLOAD_CMD);
+    Serial.println(HELP_WARDRIVE_STATS_CMD);
 
     // Bluetooth sniff/scan
     #ifdef HAS_BT
@@ -363,6 +373,7 @@ void CommandLine::runCommand(String input) {
       Serial.println(HELP_BT_SPAM_CMD);
       Serial.println(HELP_BT_FINDMY_CMD);
       Serial.println(HELP_BT_SPOOFAT_CMD);
+      Serial.println(HELP_BT_BLERP_CMD);
       Serial.println(HELP_BT_SKIM_CMD);
     #endif
     Serial.println(HELP_BRIGHTNESS_CMD);
@@ -550,6 +561,85 @@ void CommandLine::runCommand(String input) {
         sd_obj.listDir(cmd_args.get(1));
     #endif
   }
+  // Stream an SD file through a machine-readable, base64-framed serial protocol.
+  else if (cmd_args.get(0) == SD_STREAM_CMD) {
+    #ifdef HAS_SD
+      if (wifi_scan_obj.scanning()) {
+        Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"sdstream\",\"status\":\"error\",\"code\":\"BUSY\"}"));
+        return;
+      }
+      if (!sd_obj.supported) {
+        Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"sdstream\",\"status\":\"error\",\"code\":\"SD_NOT_READY\"}"));
+        return;
+      }
+      if (cmd_args.size() < 2 || cmd_args.get(1).length() == 0) {
+        Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"sdstream\",\"status\":\"error\",\"code\":\"PATH_REQUIRED\"}"));
+        return;
+      }
+
+      String path = cmd_args.get(1);
+      if (!path.startsWith("/")) path = "/" + path;
+      File input = sd_obj.getFile(path);
+      if (!input || input.isDirectory()) {
+        if (input) input.close();
+        Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"sdstream\",\"status\":\"error\",\"code\":\"FILE_NOT_FOUND\"}"));
+        return;
+      }
+
+      const size_t expected_size = input.size();
+      size_t total = 0;
+      uint32_t crc = marauder::kSdStreamCrc32Initial;
+      uint8_t raw[marauder::kSdStreamChunkSize];
+      unsigned char encoded[marauder::kSdStreamEncodedBufferSize];
+      bool success = true;
+
+      Serial.printf(
+        "@MARAUDER:{\"protocol\":1,\"command\":\"sdstream\",\"status\":\"begin\","
+        "\"encoding\":\"base64\",\"bytes\":%u}\n",
+        static_cast<unsigned int>(expected_size)
+      );
+
+      while (input.available()) {
+        const int bytes_read = input.read(raw, sizeof(raw));
+        if (bytes_read <= 0) {
+          success = false;
+          break;
+        }
+        size_t encoded_size = 0;
+        const int result = mbedtls_base64_encode(
+          encoded, sizeof(encoded), &encoded_size, raw, bytes_read);
+        if (result != 0) {
+          success = false;
+          break;
+        }
+        crc = marauder::sdStreamCrc32Update(crc, raw, bytes_read);
+        total += static_cast<size_t>(bytes_read);
+        Serial.print(F("@MARAUDER:DATA:"));
+        Serial.write(encoded, encoded_size);
+        Serial.println();
+        delay(0);
+      }
+      input.close();
+
+      if (!success || total != expected_size) {
+        Serial.printf(
+          "@MARAUDER:{\"protocol\":1,\"command\":\"sdstream\",\"status\":\"error\","
+          "\"code\":\"READ_FAILED\",\"bytes\":%u}\n",
+          static_cast<unsigned int>(total)
+        );
+        return;
+      }
+
+      crc = marauder::sdStreamCrc32Finish(crc);
+      Serial.printf(
+        "@MARAUDER:{\"protocol\":1,\"command\":\"sdstream\",\"status\":\"success\","
+        "\"bytes\":%u,\"crc32\":\"%08x\"}\n",
+        static_cast<unsigned int>(total), static_cast<unsigned int>(crc)
+      );
+    #else
+      Serial.println(F("@MARAUDER:{\"protocol\":1,\"command\":\"sdstream\",\"status\":\"error\",\"code\":\"SD_NOT_SUPPORTED\"}"));
+    #endif
+  }
   // GCOVR_EXCL_START -- requires mounted SPIFFS and SD filesystems.
   else if (cmd_args.get(0) == PROTOCOL_INFO_CMD) {
     int machine_arg = this->argSearch(&cmd_args, "--machine");
@@ -563,7 +653,7 @@ void CommandLine::runCommand(String input) {
           "@MARAUDER:{\"protocol\":1,\"tx\":\"%s\",\"command\":\"protocolinfo\","
           "\"status\":\"success\",\"code\":\"OK\",\"firmware\":\"%s\","
           "\"capabilities\":[\"spiffs-backup\",\"spiffs-backup-status\","
-          "\"spiffs-restore\"],\"backupPath\":\"/spiffs\"}\n",
+          "\"spiffs-restore\",\"sd-stream\"],\"backupPath\":\"/spiffs\"}\n",
           transaction_id.c_str(), version_number.c_str()
         );
       #else
@@ -678,6 +768,41 @@ void CommandLine::runCommand(String input) {
     }
   }
 
+  else if (cmd_args.get(0) == WARDRIVE_STATS_CMD) {
+    #ifdef HAS_DIRECT_UPLOAD
+      const int dest_sw = this->argSearch(&cmd_args, "-d");
+      const String destination = dest_sw >= 0 ? cmd_args.get(dest_sw + 1) : "both";
+      if (destination != "wdg" && destination != "wigle" && destination != "both") {
+        Serial.println(HELP_WARDRIVE_STATS_CMD);
+        return;
+      }
+      if (!settings_obj.getSavedWifiCount()) {
+        Serial.println(F("No saved WiFi network"));
+        return;
+      }
+      if (!wifi_scan_obj.joinSavedWiFi(false)) {
+        Serial.println(F("Saved WiFi connection failed"));
+        WiFi.disconnect(true);
+        wifi_scan_obj.StartScan(WIFI_SCAN_OFF, TFT_RED);
+        return;
+      }
+      String error;
+      if (destination == "wdg" || destination == "both") {
+        const bool ok = WardrivePlatformStats::fetch(WardrivePlatformStats::WDGWARS, error);
+        Serial.println(ok ? "WDGWars stats saved" : "WDGWars stats failed: " + error);
+      }
+      if (destination == "wigle" || destination == "both") {
+        const bool ok = WardrivePlatformStats::fetch(WardrivePlatformStats::WIGLE, error);
+        Serial.println(ok ? "WiGLE stats saved" : "WiGLE stats failed: " + error);
+      }
+      WiFi.disconnect(true);
+      delay(100);
+      wifi_scan_obj.StartScan(WIFI_SCAN_OFF, TFT_RED);
+    #else
+      Serial.println(F("Wardrive stats not supported"));
+    #endif
+  }
+
   else if (cmd_args.get(0) == UPLOAD_CMD) {
     #ifdef HAS_DIRECT_UPLOAD
       int dest_sw = this->argSearch(&cmd_args, "-d");
@@ -692,26 +817,60 @@ void CommandLine::runCommand(String input) {
         upload_dest = BOTH_UPLOAD;
 
       if (upload_dest > -1) {
+        #ifdef HAS_SCREEN
+        wifi_scan_obj.setUploadFileContext(0, 0, "");
+        #endif
+        if (!sd_obj.supported || !sd_obj.sd_files) {
+          Serial.println(F("SD card not available"));
+          #ifdef HAS_SCREEN
+          wifi_scan_obj.showUploadFailure("UPLOAD", "SD card not available");
+          #endif
+          return;
+        }
         if (!wifi_scan_obj.joinSavedWiFi(false)) {
           Serial.println(F("Failed to connect to saved WiFi"));
+          #ifdef HAS_SCREEN
+          wifi_scan_obj.showUploadFailure("UPLOAD", "Could not connect to WiFi");
+          #endif
           return;
         }
         delay(1000);
+        uint16_t total = 0;
+        for (int i = 0; i < sd_obj.sd_files->size(); i++) {
+          const String name = sd_obj.sd_files->get(i);
+          if ((name.startsWith("wardrive_") || name.startsWith("wigle-")) &&
+              !name.endsWith(".wigle") && !name.endsWith(".wdg") && !name.endsWith(".gpx"))
+            ++total;
+        }
+        uint16_t current = 0;
+        uint16_t succeeded = 0;
+        wifi_scan_obj.beginPlatformStatsBatch();
         for (int i = 0; i < sd_obj.sd_files->size(); i++) {
           if (sd_obj.sd_files->get(i).startsWith("wardrive_") || sd_obj.sd_files->get(i).startsWith("wigle-")) {
             if (!sd_obj.sd_files->get(i).endsWith(".wigle") && !sd_obj.sd_files->get(i).endsWith(".wdg") && !sd_obj.sd_files->get(i).endsWith(".gpx")) {
+              ++current;
+              #ifdef HAS_SCREEN
+              wifi_scan_obj.setUploadFileContext(current, total, sd_obj.sd_files->get(i));
+              #endif
               Serial.println("Uploading " + sd_obj.sd_files->get(i) + "...");
               if (wifi_scan_obj.uploadFile("/" + sd_obj.sd_files->get(i), true, upload_dest)) {
                 Serial.println("Upload OK");
+                ++succeeded;
               } else {
-                Serial.println("WiGLE failed");
+                Serial.println("Upload failed");
               }
             }
           }
         }
+        wifi_scan_obj.finishPlatformStatsBatch();
         WiFi.disconnect(true);
         delay(100);
         wifi_scan_obj.StartScan(WIFI_SCAN_OFF, TFT_RED);
+
+        #ifdef HAS_SCREEN
+        if (total) wifi_scan_obj.showUploadSummary(succeeded, total - succeeded, total);
+        else wifi_scan_obj.showUploadFailure("UPLOAD", "No wardrive logs found");
+        #endif
 
         Serial.println("Upload complete");
       }
@@ -1395,6 +1554,33 @@ void CommandLine::runCommand(String input) {
         Serial.println(F("Bluetooth not supported"));
       #endif
     }
+    else if (cmd_args.get(0) == BT_BLERP_CMD) {
+      #ifdef HAS_BT
+        int blerp_sw = this->argSearch(&cmd_args, "-t");
+        if (this->argSearch(&cmd_args, "-s") != -1) {
+          blerp_obj.SetSweepSaved(true);
+          this->startScanFromCLI(BT_ATTACK_BLERP_CHECK, TFT_ORANGE, "BLERP saved sweep");
+        }
+        else if (blerp_sw != -1) {
+          int blerp_index = cmd_args.get(blerp_sw + 1).toInt();
+          if ((blerp_index >= 0) && (blerp_index < ble_devices->size())) {
+            const BleDevice& target = ble_devices->get(blerp_index);
+            blerp_obj.SetSingleTarget(target.mac,
+                                      target.name.length() ? target.name : macToString(target.mac));
+            this->startScanFromCLI(BT_ATTACK_BLERP_CHECK, TFT_ORANGE, "BLERP check");
+          }
+          else {
+            Serial.println(F("Invalid device index"));
+            return;
+          }
+        }
+        else {
+          this->startScanFromCLI(BT_ATTACK_BLERP_CHECK, TFT_ORANGE, "BLERP check");
+        }
+      #else
+        Serial.println(F("Bluetooth not supported"));
+      #endif
+    }
     else if (cmd_args.get(0) == BT_SPOOFAT_CMD) {
       int at_sw = this->argSearch(&cmd_args, "-t");
       if (at_sw != -1) {
@@ -1895,17 +2081,11 @@ void CommandLine::runCommand(String input) {
         for (int i = 0; i < stations->size(); i++) {
           Station station = stations->get(i);
           if (station.selected) {
-            // Unselect "selected" ap
-            Station new_sta = station;
-            new_sta.selected = false;
-            stations->set(i, new_sta);
+            wifi_scan_obj.setStationSelected(i, false);
             count_unselected += 1;
           }
           else {
-            // Select "unselected" ap
-            Station new_sta = station;
-            new_sta.selected = true;
-            stations->set(i, new_sta);
+            wifi_scan_obj.setStationSelected(i, true);
             count_selected += 1;
           }
         }
@@ -1916,24 +2096,18 @@ void CommandLine::runCommand(String input) {
         // Mark Stations as selected
         for (int i = 0; i < sta_index.size(); i++) {
           int index = sta_index.get(i).toInt();
-          Station station = stations->get(index);
           if (!this->inRange(stations->size(), index)) {
             Serial.print(F("Index not in range: "));
             Serial.println(index);
             continue;
           }
+          Station station = stations->get(index);
           if (station.selected) {
-            // Unselect "selected" ap
-            Station new_sta = station;
-            new_sta.selected = false;
-            stations->set(index, new_sta);
+            wifi_scan_obj.setStationSelected(index, false);
             count_unselected += 1;
           }
           else {
-            // Select "unselected" ap
-            Station new_sta = station;
-            new_sta.selected = true;
-            stations->set(index, new_sta);
+            wifi_scan_obj.setStationSelected(index, true);
             count_selected += 1;
           }
         }

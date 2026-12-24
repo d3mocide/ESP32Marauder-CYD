@@ -1,9 +1,13 @@
 #include "MenuFunctions.h"
 #include "MenuMarquee.h"
 #include "CommandLine.h"
+#include "BlerpCheck.h"
 #include "OwnedListLifecycle.h"
 #include "CensorText.h"
 #include "lang_var.h"
+#ifdef HAS_DIRECT_UPLOAD
+#include "WardrivePlatformStats.h"
+#endif
 #if defined(HAS_CSI_MOTION)
   #include "CsiMotionMonitor.h"
 #endif
@@ -39,6 +43,41 @@ String screenMac(String value) {
 String screenIdentifier(const String& value) {
   return CensorText::looksLikeMac(value.c_str()) ? screenMac(value) : screenName(value);
 }
+
+#ifdef HAS_DIRECT_UPLOAD
+String fetchPlatformStatsWithSavedWifi(int8_t site) {
+  if (settings_obj.getSavedWifiCount() == 0) return "No saved WiFi";
+  if (!wifi_scan_obj.joinSavedWiFi(true)) {
+    WiFi.disconnect(true);
+    wifi_scan_obj.StartScan(WIFI_SCAN_OFF, TFT_RED);
+    return "Saved WiFi failed";
+  }
+  display_obj.clearScreen();
+  display_obj.showCenterText("Fetching stats...", TFT_HEIGHT / 2, true);
+  String wigleError, wdgError;
+  if (site < 0) WardrivePlatformStats::fetchBoth(wigleError, wdgError);
+  else if (site == WardrivePlatformStats::WIGLE)
+    WardrivePlatformStats::fetch(WardrivePlatformStats::WIGLE, wigleError);
+  else WardrivePlatformStats::fetch(WardrivePlatformStats::WDGWARS, wdgError);
+  WiFi.disconnect(true);
+  delay(100);
+  wifi_scan_obj.StartScan(WIFI_SCAN_OFF, TFT_RED);
+  if (wigleError.length() && wdgError.length()) return "WiGLE: " + wigleError + " / WDG: " + wdgError;
+  return wigleError.length() ? "WiGLE: " + wigleError :
+         wdgError.length() ? "WDG: " + wdgError : "";
+}
+
+void showPlatformStatsError(const String& error) {
+  if (!error.length()) return;
+  display_obj.clearScreen();
+  display_obj.tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+  display_obj.tft.setTextWrap(true);
+  display_obj.tft.setCursor(3, TFT_HEIGHT / 3);
+  display_obj.tft.println(error);
+  display_obj.tft.setTextWrap(false);
+  delay(5000);
+}
+#endif
 
 bool parseGeofenceNumber(const String& value, double& parsed) {
   char* end = nullptr;
@@ -179,6 +218,13 @@ void MenuFunctions::buttonNotSelected(int b, int x) {
   // Ensure b is within valid button index range
   b = (x - menu_start_index) % BUTTON_SCREEN_LIMIT;
 
+  #ifdef HAS_DIRECT_UPLOAD
+  if (current_menu == &wardriveStatsDetailMenu) {
+    drawWardriveStatsRow(b, x, false);
+    return;
+  }
+  #endif
+
   #ifdef HAS_MINI_SCREEN
     this->drawMiniMenuButton(b, x, false);
   #endif
@@ -208,6 +254,13 @@ void MenuFunctions::buttonSelected(int b, int x, uint16_t text_offset) {
 
   // Ensure b is within valid button index range
   b = (x - menu_start_index) % BUTTON_SCREEN_LIMIT;
+
+  #ifdef HAS_DIRECT_UPLOAD
+  if (current_menu == &wardriveStatsDetailMenu) {
+    drawWardriveStatsRow(b, x, true);
+    return;
+  }
+  #endif
 
   uint16_t color = this->getColor(current_menu->list->get(x).color);
 
@@ -378,6 +431,7 @@ void MenuFunctions::main(uint32_t currentTime)
       (wifi_scan_obj.currentScanMode != WIFI_ATTACK_BAD_MSG) &&
       (wifi_scan_obj.currentScanMode != WIFI_ATTACK_SLEEP) &&
       (wifi_scan_obj.currentScanMode != WIFI_ATTACK_SLEEP_TARGETED) &&
+      (wifi_scan_obj.currentScanMode != BT_ATTACK_BLERP_CHECK) &&
       (wifi_scan_obj.currentScanMode != WIFI_ATTACK_MIMIC) &&
 	  (wifi_scan_obj.currentScanMode != WIFI_ATTACK_FUNNY_BEACON) &&
       (wifi_scan_obj.currentScanMode != WIFI_ATTACK_RICK_ROLL))
@@ -569,6 +623,7 @@ void MenuFunctions::main(uint32_t currentTime)
           (wifi_scan_obj.currentScanMode == BT_SCAN_SIMPLE) ||
           (wifi_scan_obj.currentScanMode == BT_SCAN_SIMPLE_TWO) ||
           (wifi_scan_obj.currentScanMode == BT_ATTACK_SOUR_APPLE) ||
+          (wifi_scan_obj.currentScanMode == BT_ATTACK_BLERP_CHECK) ||
           (wifi_scan_obj.currentScanMode == BT_ATTACK_APPLE_JUICE) ||
           (wifi_scan_obj.currentScanMode == BT_ATTACK_SWIFTPAIR_SPAM) ||
           (wifi_scan_obj.currentScanMode == BT_ATTACK_SPAM_ALL) ||
@@ -684,6 +739,7 @@ void MenuFunctions::main(uint32_t currentTime)
             (wifi_scan_obj.currentScanMode == BT_SCAN_SIMPLE) ||
             (wifi_scan_obj.currentScanMode == BT_SCAN_SIMPLE_TWO) ||
             (wifi_scan_obj.currentScanMode == BT_ATTACK_SOUR_APPLE) ||
+            (wifi_scan_obj.currentScanMode == BT_ATTACK_BLERP_CHECK) ||
             (wifi_scan_obj.currentScanMode == BT_ATTACK_APPLE_JUICE) ||
             (wifi_scan_obj.currentScanMode == BT_ATTACK_SWIFTPAIR_SPAM) ||
             (wifi_scan_obj.currentScanMode == BT_ATTACK_SPAM_ALL) ||
@@ -1904,6 +1960,183 @@ bool MenuFunctions::textInput(char *buffer, size_t bufLen, const char *title)
 #endif
 
 #ifdef HAS_DIRECT_UPLOAD
+  static bool isWardriveUploadLog(const String& name) {
+    return (name.startsWith("wardrive_") || name.startsWith("wigle-")) &&
+           !name.endsWith(".wigle") && !name.endsWith(".wdg") &&
+           !name.endsWith(".gpx");
+  }
+
+  void MenuFunctions::runWardriveUpload(uint8_t upload_type, bool batch) {
+    const char* service = upload_type == WIGLE_UPLOAD ? "WiGLE" :
+                          upload_type == WDG_UPLOAD ? "WDG WARS" : "BOTH";
+    wifi_scan_obj.setUploadFileContext(0, 0, "");
+    if (!sd_obj.supported || !sd_obj.sd_files) {
+      wifi_scan_obj.showUploadFailure(service, "SD card not available");
+      return;
+    }
+    uint16_t total = batch ? 0 : 1;
+    if (batch) {
+      for (int i = 0; i < sd_obj.sd_files->size(); ++i)
+        if (isWardriveUploadLog(sd_obj.sd_files->get(i))) ++total;
+    }
+    if (!total) {
+      wifi_scan_obj.showUploadFailure(service, "No wardrive logs found");
+      return;
+    }
+    if (!settings_obj.getSavedWifiCount()) {
+      wifi_scan_obj.showUploadFailure(service, "No saved WiFi network");
+      return;
+    }
+    if (!wifi_scan_obj.joinSavedWiFi(true)) {
+      wifi_scan_obj.showUploadFailure(service, "Could not connect to WiFi");
+      return;
+    }
+
+    uint16_t succeeded = 0;
+    uint16_t failed = 0;
+    uint16_t current = 0;
+    wifi_scan_obj.beginPlatformStatsBatch();
+    const int fileCount = batch ? sd_obj.sd_files->size() : 1;
+    for (int i = 0; i < fileCount; ++i) {
+      const String name = batch ? sd_obj.sd_files->get(i) : sd_obj.selected_file_name;
+      if (batch && !isWardriveUploadLog(name)) continue;
+      ++current;
+      wifi_scan_obj.setUploadFileContext(current, total, name);
+      Serial.println("Uploading " + name + "...");
+      if (wifi_scan_obj.uploadFile("/" + name, true, upload_type)) ++succeeded;
+      else ++failed;
+    }
+    wifi_scan_obj.finishPlatformStatsBatch();
+    WiFi.disconnect(true);
+    delay(100);
+    wifi_scan_obj.StartScan(WIFI_SCAN_OFF, TFT_RED);
+    wifi_scan_obj.showUploadSummary(succeeded, failed, total);
+  }
+
+  void MenuFunctions::drawWardriveStatsRow(int row, int index, bool selected) {
+    if (index < 0 || index >= wardriveStatsDetailMenu.list->size()) return;
+    TFT_eSPI& tft = display_obj.tft;
+    const int16_t x = KEY_X - KEY_W / 2;
+    const int16_t y = KEY_Y + row * (KEY_H + KEY_SPACING_Y) - KEY_H / 2
+      #if defined(HAS_MINI_SCREEN) && !defined(MARAUDER_POOM)
+      - 4
+      #endif
+      ;
+    const uint16_t panel = tft.color565(27, 32, 39);
+    const uint16_t accent = wardriveStatsSite == WardrivePlatformStats::WIGLE ? TFT_CYAN : TFT_GREEN;
+    tft.fillRoundRect(x, y, KEY_W, KEY_H, 3, panel);
+    if (selected) tft.drawRoundRect(x, y, KEY_W, KEY_H, 3, accent);
+    String line = wardriveStatsDetailMenu.list->get(index).name;
+    int separator = line.indexOf('|');
+    String label = separator < 0 ? line : line.substring(0, separator);
+    String value = separator < 0 ? "" : line.substring(separator + 1);
+    tft.setTextSize(1);
+    tft.setTextWrap(false);
+    tft.setTextDatum(TL_DATUM);
+    #ifdef HAS_MINI_SCREEN
+      tft.setFreeFont(NULL);
+      bool clipped = false;
+      while (value.length() > 1 && (tft.textWidth(label, 1) + tft.textWidth(value + "~", 1) > KEY_W - 12)) {
+        value.remove(value.length() - 1);
+        clipped = true;
+      }
+      if (clipped) value += "~";
+      tft.setTextColor(accent, panel);
+      tft.drawString(label, x + 4, y + 2, 1);
+      tft.setTextColor(TFT_WHITE, panel);
+      tft.setTextDatum(TR_DATUM);
+      tft.drawString(value, x + KEY_W - 4, y + 2, 1);
+    #else
+      tft.setFreeFont(MENU_FONT);
+      bool clipped = false;
+      while (value.length() > 1 && (tft.textWidth(label, 1) + tft.textWidth(value + "~", 1) > KEY_W - 20)) {
+        value.remove(value.length() - 1);
+        clipped = true;
+      }
+      if (clipped) value += "~";
+      tft.setTextColor(accent, panel);
+      tft.drawString(label, x + 8, y + 5, 1);
+      tft.setTextColor(TFT_WHITE, panel);
+      tft.setTextDatum(TR_DATUM);
+      tft.drawString(value, x + KEY_W - 8, y + 5, 1);
+    #endif
+    tft.setTextDatum(TL_DATUM);
+    tft.setFreeFont(NULL);
+  }
+
+  void MenuFunctions::buildWardriveStatsDetail(uint8_t site) {
+    wardriveStatsSite = site;
+    wardriveStatsDetailMenu.list->clear();
+    wardriveStatsDetailMenu.name = site == WardrivePlatformStats::WIGLE ? "WIGLE STATS" : "WDG WARS STATS";
+    wardriveStatsDetailMenu.parentMenu = &wardriveStatsMenu;
+    this->addNodes(&wardriveStatsDetailMenu, "Back", TFTLIGHTGREY, 255, [this]() {
+      this->changeMenu(&wardriveStatsMenu, true);
+    });
+    DynamicJsonDocument cache(4096);
+    WardrivePlatformStats::load(cache);
+    JsonVariantConst data = cache[site == WardrivePlatformStats::WIGLE ? "wigle" : "wdgwars"];
+    if (data.isNull()) {
+      this->addNodes(&wardriveStatsDetailMenu, "No saved stats", TFTYELLOW, 255, []() {});
+    } else {
+      String user = screenName(data["user"] | "");
+      if (user.length()) this->addNodes(&wardriveStatsDetailMenu, ("USER|" + user).c_str(), TFTCYAN, 255, []() {});
+      String asOf = data["as_of"] | "";
+      if (asOf.length()) this->addNodes(&wardriveStatsDetailMenu, ("AS OF|" + asOf).c_str(), TFTCYAN, 255, []() {});
+      auto addCount = [this, data](const char* label, const char* key, bool abbreviate = true) {
+        uint32_t number = data[key].as<uint32_t>();
+        String value = abbreviate ? WardrivePlatformStats::compact(number) : String(number);
+        this->addNodes(&wardriveStatsDetailMenu, (String(label) + "|" + value).c_str(), TFTCYAN, 255, []() {});
+      };
+      if (site == WardrivePlatformStats::WIGLE) {
+        addCount("WI-FI GPS", "wifi");
+        if (!data["week_growth"].isNull()) {
+          String growthLabel = data["growth_days"].as<int32_t>() == 7 ? "THIS WEEK" :
+                               String("IN ") + String(data["growth_days"].as<int32_t>()) + " DAYS";
+          addCount(growthLabel.c_str(), "week_growth");
+        }
+        addCount("WORLD RANK", "rank", false);
+        addCount("MONTH RANK", "month_rank", false);
+        if (data["prev_rank"].as<uint32_t>() && data["rank"].as<uint32_t>())
+          this->addNodes(&wardriveStatsDetailMenu,
+            (String("WORLD MOVE|") + String(static_cast<int32_t>(data["prev_rank"].as<uint32_t>()) - static_cast<int32_t>(data["rank"].as<uint32_t>()))).c_str(),
+            TFTCYAN, 255, []() {});
+        if (data["prev_month_rank"].as<uint32_t>() && data["month_rank"].as<uint32_t>())
+          this->addNodes(&wardriveStatsDetailMenu,
+            (String("MONTH MOVE|") + String(static_cast<int32_t>(data["prev_month_rank"].as<uint32_t>()) - static_cast<int32_t>(data["month_rank"].as<uint32_t>()))).c_str(),
+            TFTCYAN, 255, []() {});
+        addCount("BLUETOOTH", "bluetooth");
+        addCount("CELL TOWERS", "cell");
+        addCount("THIS MONTH", "month", false);
+        addCount("LAST MONTH", "last_month", false);
+        addCount("SIGHTINGS", "sightings");
+        addCount("ALL WI-FI", "wifi_all");
+      } else {
+        const bool fieldsVerified = data["fields_verified"] == 1;
+        auto addAvailableCount = [&data, &addCount](const char* label, const char* key, bool abbreviate = true) {
+          if (!data[key].isNull()) addCount(label, key, abbreviate);
+        };
+        addAvailableCount("TOTAL FOUND", "total");
+        String gang = screenName(data["gang"] | "");
+        if (gang.length()) this->addNodes(&wardriveStatsDetailMenu, ("GANG|" + gang).c_str(), TFTCYAN, 255, []() {});
+        if (fieldsVerified) addAvailableCount("WORLD RANK", "rank", false);
+        addAvailableCount("WI-FI", "wifi");
+        addAvailableCount("BLUETOOTH", "ble");
+        addAvailableCount("AIRCRAFT", "aircraft");
+        addAvailableCount("MESH", "mesh");
+        if (fieldsVerified) {
+          addAvailableCount("BADGES", "badges", false);
+          addAvailableCount("NEW 24H", "new_used", false);
+          addAvailableCount("24H CAP", "new_cap", false);
+        }
+      }
+    }
+    this->addNodes(&wardriveStatsDetailMenu, "Fetch stats", TFTGREEN, 255, [this]() {
+      showPlatformStatsError(fetchPlatformStatsWithSavedWifi(wardriveStatsSite));
+      buildWardriveStatsDetail(wardriveStatsSite);
+    });
+    this->changeMenu(&wardriveStatsDetailMenu, true);
+  }
+
   void MenuFunctions::buildUploadFileMenu() {
     if (sd_obj.supported) {
       this->setupSDFileList();
@@ -1917,6 +2150,11 @@ bool MenuFunctions::textInput(char *buffer, size_t bufLen, const char *title)
 
       this->addNodes(&uploadLogsMenu, "Back", TFTLIGHTGREY, 0, [this]() {
         this->changeMenu(uploadLogsMenu.parentMenu, true);
+      });
+
+      this->addNodes(&uploadLogsMenu, "Wardrive Stats", TFTCYAN, 0, [this]() {
+        wardriveStatsMenu.parentMenu = &uploadLogsMenu;
+        this->changeMenu(&wardriveStatsMenu, true);
       });
 
       this->addNodes(&uploadLogsMenu, "Delete Wardrive Logs", TFTORANGE, 0, [this]() {
@@ -2225,6 +2463,45 @@ void MenuFunctions::buildBluetoothFoxHuntMenu() {
   this->changeMenu(&foxHuntMenu, true);
 }
 
+// BLERP Check: sweep every connectable BLE device, or probe a single device
+// picked from the retained BLE list (populated by the BLE sniff scans).
+void MenuFunctions::buildBlerpMenu() {
+  #ifdef HAS_BT
+  if (blerpMenu.list == nullptr)
+    blerpMenu.list = new LinkedList<MenuNode>();
+  else
+    blerpMenu.list->clear();
+  blerpMenu.parentMenu = &bluetoothAttackMenu;
+  this->addNodes(&blerpMenu, text09, TFTLIGHTGREY, 0, [this]() { this->changeMenu(blerpMenu.parentMenu, true); });
+  this->addNodes(&blerpMenu, "Sweep All Devices", TFTORANGE, ATTACKS, [this]() {
+    blerp_obj.SetSweepSaved(true);
+    display_obj.clearScreen();
+    this->drawStatusBar();
+    wifi_scan_obj.StartScan(BT_ATTACK_BLERP_CHECK, TFT_ORANGE);
+  });
+  this->addNodes(&blerpMenu, "Refresh", TFTYELLOW, 255, [this]() { buildBlerpMenu(); });
+
+  if (ble_devices == nullptr || ble_devices->size() == 0) {
+    this->addNodes(&blerpMenu, "No devices. Sniff BT first.", TFTDARKGREY, 255, [this]() { buildBlerpMenu(); });
+  }
+
+  for (int i = 0; i < ble_devices->size(); i++) {
+    const BleDevice& device = ble_devices->get(i);
+    String label = String(device.rssi) + " " +
+                   screenIdentifier(device.name.length() ? device.name : macToString(device.mac));
+    this->addNodes(&blerpMenu, label.c_str(), rssiToMenuColor(device.rssi), 255, [this, i]() {
+      const BleDevice& dev = ble_devices->get(i);
+      blerp_obj.SetSingleTarget(dev.mac,
+                                dev.name.length() ? dev.name : macToString(dev.mac));
+      display_obj.clearScreen();
+      this->drawStatusBar();
+      wifi_scan_obj.StartScan(BT_ATTACK_BLERP_CHECK, TFT_ORANGE);
+    });
+  }
+  this->changeMenu(&blerpMenu, true);
+  #endif
+}
+
 // Function to build the menus
 void MenuFunctions::RunSetup()
 {
@@ -2274,6 +2551,10 @@ void MenuFunctions::RunSetup()
   wifiSnifferMenu.buildKind = MenuBuildKind::WIFI_SNIFFER;
   wifiScannerMenu.buildKind = MenuBuildKind::WIFI_SCANNER;
   wifiAttackMenu.buildKind = MenuBuildKind::WIFI_ATTACK;
+  attackModeMenu.list = new LinkedList<MenuNode>();
+  attackTargetMenu.list = new LinkedList<MenuNode>();
+  attackStationMenu.list = new LinkedList<MenuNode>();
+  attackReviewMenu.list = new LinkedList<MenuNode>();
   /*#ifdef HAS_GPS
     wardrivingMenu.list = new LinkedList<MenuNode>();
   #endif*/
@@ -2311,6 +2592,8 @@ void MenuFunctions::RunSetup()
 
   #ifdef HAS_DIRECT_UPLOAD
     uploadLogsMenu.list = new LinkedList<MenuNode>();
+    wardriveStatsMenu.list = new LinkedList<MenuNode>();
+    wardriveStatsDetailMenu.list = new LinkedList<MenuNode>();
     uploadAllMenu.list = new LinkedList<MenuNode>();
     deleteAllMenu.list = new LinkedList<MenuNode>();
     actionMenu.list = new LinkedList<MenuNode>();
@@ -2331,6 +2614,7 @@ void MenuFunctions::RunSetup()
   #endif
 
   foxHuntMenu.list = new LinkedList<MenuNode>();
+  blerpMenu.list = new LinkedList<MenuNode>();
   reconMenu.buildKind = MenuBuildKind::RECON;
 
   // Work menu names
@@ -2352,6 +2636,10 @@ void MenuFunctions::RunSetup()
   wifiSnifferMenu.name = text_table1[20];
   wifiScannerMenu.name = "Scanners";
   wifiAttackMenu.name = text_table1[21];
+  attackModeMenu.name = "Target Mode";
+  attackTargetMenu.name = "Choose Targets";
+  attackStationMenu.name = "Pick Stations";
+  attackReviewMenu.name = "Review Attack";
   wifiGeneralMenu.name = text_table1[22];
   saveFileMenu.name = "Save/Load Files";
   saveSSIDsMenu.name = "Save SSIDs";
@@ -2378,6 +2666,8 @@ void MenuFunctions::RunSetup()
 
   #ifdef HAS_DIRECT_UPLOAD
     uploadLogsMenu.name = "Upload Logs";
+    wardriveStatsMenu.name = "PLATFORM STATS";
+    wardriveStatsDetailMenu.name = "STATS";
     uploadAllMenu.name = "Upload All?";
     deleteAllMenu.name = "Delete All?";
     actionMenu.name = "Destination";
@@ -2429,10 +2719,8 @@ void MenuFunctions::RunSetup()
   });
   this->addNodes(&evilPortalMenu, "AP Config", TFTMAGENTA, SD_UPDATE, [this]() {
     if (evil_portal_obj.setAPFromConfig()) {
-      display_obj.clearScreen();
-      this->drawStatusBar();
-      wifi_scan_obj.StartScan(WIFI_SCAN_EVIL_PORTAL, TFT_MAGENTA);
-      wifi_scan_obj.setMac();
+      attack_plan_scope = "AP Config";
+      buildAttackReviewMenu();
     }
     else
       this->changeMenu(&evilPortalMenu, true);
@@ -2592,6 +2880,13 @@ void MenuFunctions::RunSetup()
       }, settings_obj.loadSetting<bool>(settingName.c_str()));
     }
   }
+
+  #if defined(HAS_TOUCH) && defined(HAS_ILI9341) && !defined(HAS_CYD_TOUCH) && !defined(HAS_CAP_TOUCH)
+    this->addNodes(&settingsMenu, "Calibrate Touch", TFTCYAN, SETTINGS, [this]() {
+      display_obj.calibrateTouch();
+      this->changeMenu(&settingsMenu, true);
+    });
+  #endif
 
   Serial.println("Finished settings nodes");
 
@@ -3543,7 +3838,7 @@ void MenuFunctions::buildWiFiGeneralMenu()
     &wifiStationMenu, &ssidsMenu, &setMacMenu, &genAPMacMenu,
     &generateSSIDsMenu
     #ifdef HAS_DIRECT_UPLOAD
-      , &uploadAllMenu, &deleteAllMenu, &actionMenu
+      , &uploadAllMenu, &deleteAllMenu, &actionMenu, &wardriveStatsMenu
     #endif
   };
   constexpr size_t dependent_count = sizeof(dependent_menus) / sizeof(dependent_menus[0]);
@@ -3814,15 +4109,14 @@ void MenuFunctions::buildWiFiGeneralMenu()
 
             for (int y = 0; y < access_points->get(i).stations->size(); y++) {
               int cur_ap_sta_inx = access_points->get(i).stations->get(y);
-              Station new_sta = stations->get(cur_ap_sta_inx);
-              new_sta.selected = !stations->get(cur_ap_sta_inx).selected;
+              const bool selected = !stations->get(cur_ap_sta_inx).selected;
 
               // Change selection status of menu node
               MenuNode new_node = current_menu->list->get(y + 2);
               new_node.selected = !current_menu->list->get(y + 2).selected;
               current_menu->list->set(y + 2, new_node);
 
-              stations->set(cur_ap_sta_inx, new_sta);
+              wifi_scan_obj.setStationSelected(cur_ap_sta_inx, selected);
             }
 
             this->changeMenu(current_menu, true);
@@ -3835,15 +4129,14 @@ void MenuFunctions::buildWiFiGeneralMenu()
 
             const String station_label = screenMac(macToString(stations->get(cur_ap_sta)));
             this->addNodes(&wifiStationMenu, station_label.c_str(), TFTCYAN, 255, [this, i, cur_ap_sta, x](){
-            Station new_sta = stations->get(cur_ap_sta);
-            new_sta.selected = !stations->get(cur_ap_sta).selected;
+            const bool selected = !stations->get(cur_ap_sta).selected;
 
             // Change selection status of menu node
             MenuNode new_node = current_menu->list->get(x + 2);
             new_node.selected = !current_menu->list->get(x + 2).selected;
             current_menu->list->set(x + 2, new_node);
 
-            stations->set(cur_ap_sta, new_sta);
+            wifi_scan_obj.setStationSelected(cur_ap_sta, selected);
             }, stations->get(cur_ap_sta).selected);
           }
 
@@ -4025,149 +4318,42 @@ void MenuFunctions::buildWiFiGeneralMenu()
       this->changeMenu(&uploadLogsMenu, true);
     });
 
+    this->addNodes(&wifiGeneralMenu, "Wardrive Stats", TFTCYAN, 255, [this]() {
+      wardriveStatsMenu.parentMenu = &wifiGeneralMenu;
+      this->changeMenu(&wardriveStatsMenu, true);
+    });
+
+    wardriveStatsMenu.parentMenu = &wifiGeneralMenu;
+    this->addNodes(&wardriveStatsMenu, "Back", TFTLIGHTGREY, 255, [this]() {
+      this->changeMenu(wardriveStatsMenu.parentMenu, true);
+    });
+    this->addNodes(&wardriveStatsMenu, "WiGLE Stats", TFTCYAN, 255, [this]() {
+      this->buildWardriveStatsDetail(WardrivePlatformStats::WIGLE);
+    });
+    this->addNodes(&wardriveStatsMenu, "WDG Wars Stats", TFTGREEN, 255, [this]() {
+      this->buildWardriveStatsDetail(WardrivePlatformStats::WDGWARS);
+    });
+    this->addNodes(&wardriveStatsMenu, "Fetch Stats", TFTYELLOW, 255, [this]() {
+      showPlatformStatsError(fetchPlatformStatsWithSavedWifi(-1));
+      this->changeMenu(&wardriveStatsMenu, true);
+    });
+
     uploadAllMenu.parentMenu = &uploadLogsMenu;
     this->addNodes(&uploadAllMenu, text09, TFTLIGHTGREY, 0, [this]() {
       this->changeMenu(uploadAllMenu.parentMenu, true);
     });
     this->addNodes(&uploadAllMenu, "WiGLE", TFTLIGHTGREY, 0, [this]() {
-      display_obj.tft.setTextColor(TFT_CYAN, TFT_BLACK);
-
-      if (settings_obj.getSavedWifiCount() == 0) {
-        display_obj.clearScreen();
-        display_obj.tft.setTextWrap(true);
-        display_obj.tft.setCursor(0, SCREEN_HEIGHT / 3);
-        display_obj.tft.println("WiFi Credentials Empty.");
-        display_obj.tft.println("Returning...");
-        display_obj.tft.setTextWrap(false);
-      }
-      else {
-        if (!wifi_scan_obj.joinSavedWiFi(true)) {
-          display_obj.clearScreen();
-          display_obj.tft.setTextWrap(true);
-          display_obj.tft.setCursor(0, SCREEN_HEIGHT / 3);
-          display_obj.tft.println("Could not connect to WiFi.");
-          display_obj.tft.println("Returning...");
-          display_obj.tft.setTextWrap(false);
-        }
-        else {
-          delay(1000);
-          for (int i = 0; i < sd_obj.sd_files->size(); i++) {
-            if (sd_obj.sd_files->get(i).startsWith("wardrive_") || sd_obj.sd_files->get(i).startsWith("wigle-")) {
-              if (!sd_obj.sd_files->get(i).endsWith(".wigle") && !sd_obj.sd_files->get(i).endsWith(".wdg") && !sd_obj.sd_files->get(i).endsWith(".gpx")) {
-                Serial.println("Uploading " + sd_obj.sd_files->get(i) + "...");
-                if (wifi_scan_obj.uploadFile("/" + sd_obj.sd_files->get(i), true, WIGLE_UPLOAD)) {
-                  display_obj.clearScreen();
-                  display_obj.showCenterText("WiGLE OK", TFT_HEIGHT / 2);
-                } else {
-                  display_obj.clearScreen();
-                  display_obj.showCenterText("WiGLE failed", TFT_HEIGHT / 2);
-                }
-              }
-            }
-          }
-          WiFi.disconnect(true);
-          delay(100);
-          wifi_scan_obj.StartScan(WIFI_SCAN_OFF, TFT_RED);
-        }
-      }
-
-      delay(2000);
-
+      this->runWardriveUpload(WIGLE_UPLOAD, true);
       this->changeMenu(uploadAllMenu.parentMenu, true);
     });
     this->addNodes(&uploadAllMenu, "WDGWars", TFTLIGHTGREY, 0, [this]() {
-      display_obj.tft.setTextColor(TFT_CYAN, TFT_BLACK);
-
-      if (settings_obj.getSavedWifiCount() == 0) {
-        display_obj.clearScreen();
-        display_obj.tft.setTextWrap(true);
-        display_obj.tft.setCursor(0, SCREEN_HEIGHT / 3);
-        display_obj.tft.println("WiFi Credentials Empty.");
-        display_obj.tft.println("Returning...");
-        display_obj.tft.setTextWrap(false);
-      }
-      else {
-        if (!wifi_scan_obj.joinSavedWiFi(true)) {
-          display_obj.clearScreen();
-          display_obj.tft.setTextWrap(true);
-          display_obj.tft.setCursor(0, SCREEN_HEIGHT / 3);
-          display_obj.tft.println("Could not connect to WiFi.");
-          display_obj.tft.println("Returning...");
-          display_obj.tft.setTextWrap(false);
-        }
-        else {
-          delay(1000);
-          for (int i = 0; i < sd_obj.sd_files->size(); i++) {
-            if (sd_obj.sd_files->get(i).startsWith("wardrive_") || sd_obj.sd_files->get(i).startsWith("wigle-")) {
-              if (!sd_obj.sd_files->get(i).endsWith(".wigle") && !sd_obj.sd_files->get(i).endsWith(".wdg") && !sd_obj.sd_files->get(i).endsWith(".gpx")) {
-                Serial.println("Uploading " + sd_obj.sd_files->get(i) + "...");
-                if (wifi_scan_obj.uploadFile("/" + sd_obj.sd_files->get(i), true, WDG_UPLOAD)) {
-                  display_obj.clearScreen();
-                  display_obj.showCenterText("WDG OK", TFT_HEIGHT / 2);
-                } else {
-                  display_obj.clearScreen();
-                  display_obj.showCenterText("WDG failed", TFT_HEIGHT / 2);
-                }
-              }
-            }
-          }
-          WiFi.disconnect(true);
-          delay(100);
-          wifi_scan_obj.StartScan(WIFI_SCAN_OFF, TFT_RED);
-        }
-      }
-
-      delay(2000);
-
+      this->runWardriveUpload(WDG_UPLOAD, true);
       this->changeMenu(uploadAllMenu.parentMenu, true);
     });
     this->addNodes(&uploadAllMenu, "Both", TFTLIGHTGREY, 0, [this]() {
-      display_obj.tft.setTextColor(TFT_CYAN, TFT_BLACK);
-
-      if (settings_obj.getSavedWifiCount() == 0) {
-        display_obj.clearScreen();
-        display_obj.tft.setTextWrap(true);
-        display_obj.tft.setCursor(0, SCREEN_HEIGHT / 3);
-        display_obj.tft.println("WiFi Credentials Empty.");
-        display_obj.tft.println("Returning...");
-        display_obj.tft.setTextWrap(false);
-      }
-      else {
-        if (!wifi_scan_obj.joinSavedWiFi(true)) {
-          display_obj.clearScreen();
-          display_obj.tft.setTextWrap(true);
-          display_obj.tft.setCursor(0, SCREEN_HEIGHT / 3);
-          display_obj.tft.println("Could not connect to WiFi.");
-          display_obj.tft.println("Returning...");
-          display_obj.tft.setTextWrap(false);
-        }
-        else {
-          delay(1000);
-          for (int i = 0; i < sd_obj.sd_files->size(); i++) {
-            if (sd_obj.sd_files->get(i).startsWith("wardrive_") || sd_obj.sd_files->get(i).startsWith("wigle-")) {
-              if (!sd_obj.sd_files->get(i).endsWith(".wigle") && !sd_obj.sd_files->get(i).endsWith(".wdg") && !sd_obj.sd_files->get(i).endsWith(".gpx")) {
-                Serial.println("Uploading " + sd_obj.sd_files->get(i) + "...");
-                if (wifi_scan_obj.uploadFile("/" + sd_obj.sd_files->get(i), true, BOTH_UPLOAD)) {
-                  display_obj.clearScreen();
-                  display_obj.showCenterText("Upload OK", TFT_HEIGHT / 2);
-                } else {
-                  display_obj.clearScreen();
-                  display_obj.showCenterText("Upload failed", TFT_HEIGHT / 2);
-                }
-              }
-            }
-          }
-          WiFi.disconnect(true);
-          delay(100);
-          wifi_scan_obj.StartScan(WIFI_SCAN_OFF, TFT_RED);
-        }
-      }
-
-      delay(2000);
-
+      this->runWardriveUpload(BOTH_UPLOAD, true);
       this->changeMenu(uploadAllMenu.parentMenu, true);
     });
-
     deleteAllMenu.parentMenu = &uploadLogsMenu;
     this->addNodes(&deleteAllMenu, "No", TFTLIGHTGREY, 0, [this]() {
       this->changeMenu(deleteAllMenu.parentMenu, true);
@@ -4207,127 +4393,15 @@ void MenuFunctions::buildWiFiGeneralMenu()
       this->changeMenu(actionMenu.parentMenu, true);
     });
     this->addNodes(&actionMenu, "WiGLE", TFTLIGHTGREY, 0, [this]() {
-      display_obj.tft.setTextColor(TFT_CYAN, TFT_BLACK);
-
-      if (settings_obj.getSavedWifiCount() == 0) {
-        display_obj.clearScreen();
-        display_obj.tft.setTextWrap(true);
-        display_obj.tft.setCursor(0, SCREEN_HEIGHT / 3);
-        display_obj.tft.println("WiFi Credentials Empty.");
-        display_obj.tft.println("Returning...");
-        display_obj.tft.setTextWrap(false);
-      }
-      else {
-        if (!wifi_scan_obj.joinSavedWiFi(true)) {
-          display_obj.clearScreen();
-          display_obj.tft.setTextWrap(true);
-          display_obj.tft.setCursor(0, SCREEN_HEIGHT / 3);
-          display_obj.tft.setTextColor(TFT_CYAN, TFT_BLACK);
-          display_obj.tft.println("Could not connect to WiFi.");
-          display_obj.tft.println("Returning...");
-          display_obj.tft.setTextWrap(false);
-        }
-        else {
-          delay(1000);
-          Serial.println("Uploading " + sd_obj.selected_file_name + "...");
-          if (wifi_scan_obj.uploadFile("/" + sd_obj.selected_file_name, true, WIGLE_UPLOAD)) {
-            display_obj.clearScreen();
-            display_obj.showCenterText("WiGLE OK", TFT_HEIGHT / 2, true);
-          } else {
-            display_obj.clearScreen();
-            display_obj.showCenterText("WiGLE failed", TFT_HEIGHT / 2, true);
-          }
-
-          WiFi.disconnect(true);
-          delay(100);
-          wifi_scan_obj.StartScan(WIFI_SCAN_OFF, TFT_RED);
-        }
-      }
-
-      delay(2000);
-
+      this->runWardriveUpload(WIGLE_UPLOAD, false);
       this->changeMenu(&actionMenu, true);
     });
     this->addNodes(&actionMenu, "WDGWars", TFTLIGHTGREY, 0, [this]() {
-      display_obj.tft.setTextColor(TFT_CYAN, TFT_BLACK);
-
-      if (settings_obj.getSavedWifiCount() == 0) {
-        display_obj.clearScreen();
-        display_obj.tft.setTextWrap(true);
-        display_obj.tft.setCursor(0, SCREEN_HEIGHT / 3);
-        display_obj.tft.println("WiFi Credentials Empty.");
-        display_obj.tft.println("Returning...");
-        display_obj.tft.setTextWrap(false);
-      }
-      else {
-        if (!wifi_scan_obj.joinSavedWiFi(true)) {
-          display_obj.clearScreen();
-          display_obj.tft.setTextWrap(true);
-          display_obj.tft.setCursor(0, SCREEN_HEIGHT / 3);
-          display_obj.tft.println("Could not connect to WiFi.");
-          display_obj.tft.println("Returning...");
-          display_obj.tft.setTextWrap(false);
-        }
-        else {
-          delay(1000);
-          Serial.println("Uploading " + sd_obj.selected_file_name + "...");
-          if (wifi_scan_obj.uploadFile("/" + sd_obj.selected_file_name, true, WDG_UPLOAD)) {
-            display_obj.clearScreen();
-            display_obj.showCenterText("WDG OK", TFT_HEIGHT / 2, true);
-          } else {
-            display_obj.clearScreen();
-            display_obj.showCenterText("WDG failed", TFT_HEIGHT / 2, true);
-          }
-
-          WiFi.disconnect(true);
-        delay(100);
-        wifi_scan_obj.StartScan(WIFI_SCAN_OFF, TFT_RED);
-        }
-      }
-
-      delay(2000);
-
+      this->runWardriveUpload(WDG_UPLOAD, false);
       this->changeMenu(&actionMenu, true);
     });
     this->addNodes(&actionMenu, "Both", TFTLIGHTGREY, 0, [this]() {
-      display_obj.tft.setTextColor(TFT_CYAN, TFT_BLACK);
-
-      if (settings_obj.getSavedWifiCount() == 0) {
-        display_obj.clearScreen();
-        display_obj.tft.setTextWrap(true);
-        display_obj.tft.setCursor(0, SCREEN_HEIGHT / 3);
-        display_obj.tft.println("WiFi Credentials Empty.");
-        display_obj.tft.println("Returning...");
-        display_obj.tft.setTextWrap(false);
-      }
-      else {
-        if (!wifi_scan_obj.joinSavedWiFi(true)) {
-          display_obj.clearScreen();
-          display_obj.tft.setTextWrap(true);
-          display_obj.tft.setCursor(0, SCREEN_HEIGHT / 3);
-          display_obj.tft.println("Could not connect to WiFi.");
-          display_obj.tft.println("Returning...");
-          display_obj.tft.setTextWrap(false);
-        }
-        else {
-          delay(1000);
-          Serial.println("Uploading " + sd_obj.selected_file_name + "...");
-          if (wifi_scan_obj.uploadFile("/" + sd_obj.selected_file_name, true, BOTH_UPLOAD)) {
-            display_obj.clearScreen();
-            display_obj.showCenterText("Upload OK", TFT_HEIGHT / 2, true);
-          } else {
-            display_obj.clearScreen();
-            display_obj.showCenterText("Upload failed", TFT_HEIGHT / 2, true);
-          }
-
-          WiFi.disconnect(true);
-          delay(100);
-          wifi_scan_obj.StartScan(WIFI_SCAN_OFF, TFT_RED);
-        }
-      }
-
-      delay(2000);
-
+      this->runWardriveUpload(BOTH_UPLOAD, false);
       this->changeMenu(&actionMenu, true);
     });
   #endif
@@ -4483,6 +4557,9 @@ void MenuFunctions::buildBluetoothAttackMenu()
     this->drawStatusBar();
     wifi_scan_obj.StartScan(BT_ATTACK_SPAM_ALL, TFT_MAGENTA);
   });
+  this->addNodes(&bluetoothAttackMenu, "BLERP Check", TFTORANGE, ATTACKS, [this]() {
+    buildBlerpMenu();
+  });
 
 #endif
 
@@ -4603,6 +4680,404 @@ void MenuFunctions::buildBluetoothAttackMenu()
 #endif
 
 // Function to add MenuNodes to a menu
+int MenuFunctions::selectedAttackApCount() const {
+  extern LinkedList<AccessPoint>* access_points;
+  int count = 0;
+  for (int i = 0; i < access_points->size(); ++i)
+    if (access_points->get(i).selected) ++count;
+  return count;
+}
+
+int MenuFunctions::selectedAttackStationCount() const {
+  extern LinkedList<Station>* stations;
+  int count = 0;
+  for (int i = 0; i < stations->size(); ++i)
+    if (stations->get(i).selected) ++count;
+  return count;
+}
+
+int MenuFunctions::selectedAttackSsidCount() const {
+  extern LinkedList<ssid>* ssids;
+  int count = 0;
+  for (int i = 0; i < ssids->size(); ++i)
+    if (ssids->get(i).selected) ++count;
+  return count;
+}
+
+void MenuFunctions::clearAttackApSelections() {
+  extern LinkedList<AccessPoint>* access_points;
+  for (int i = 0; i < access_points->size(); ++i) {
+    AccessPoint ap = access_points->get(i);
+    ap.selected = false;
+    ap.attack_scope = ATTACK_AP_SCOPE_NONE;
+    access_points->set(i, ap);
+  }
+}
+
+void MenuFunctions::clearAttackStationSelections() {
+  extern LinkedList<Station>* stations;
+  for (int i = 0; i < stations->size(); ++i) {
+    Station station = stations->get(i);
+    station.selected = false;
+    stations->set(i, station);
+  }
+}
+
+void MenuFunctions::clearAttackStationsForAp(uint16_t ap_index) {
+  extern LinkedList<AccessPoint>* access_points;
+  extern LinkedList<Station>* stations;
+  if (ap_index >= access_points->size()) return;
+  AccessPoint ap = access_points->get(ap_index);
+  if (!ap.stations) return;
+  for (int i = 0; i < ap.stations->size(); ++i) {
+    const int station_index = ap.stations->get(i);
+    if (station_index >= 0 && station_index < stations->size())
+      wifi_scan_obj.setStationSelected(station_index, false);
+  }
+}
+
+void MenuFunctions::setAttackApScope(uint16_t ap_index, AttackTargetMode mode) {
+  extern LinkedList<AccessPoint>* access_points;
+  if (ap_index >= access_points->size()) return;
+  AccessPoint ap = access_points->get(ap_index);
+  ap.attack_scope = static_cast<uint8_t>(mode);
+  ap.selected = mode != AttackTargetMode::NONE;
+  access_points->set(ap_index, ap);
+}
+
+int MenuFunctions::attackApProfileCount() const {
+  extern LinkedList<AccessPoint>* access_points;
+  int count = 0;
+  for (int i = 0; i < access_points->size(); ++i)
+    if (access_points->get(i).attack_scope != ATTACK_AP_SCOPE_NONE) ++count;
+  return count;
+}
+
+int MenuFunctions::selectedAttackStationCount(uint16_t ap_index) const {
+  extern LinkedList<AccessPoint>* access_points;
+  extern LinkedList<Station>* stations;
+  if (ap_index >= access_points->size()) return 0;
+  AccessPoint ap = access_points->get(ap_index);
+  if (!ap.stations) return 0;
+  int count = 0;
+  for (int i = 0; i < ap.stations->size(); ++i) {
+    const int station_index = ap.stations->get(i);
+    if (station_index >= 0 && station_index < stations->size() &&
+        stations->get(station_index).selected) ++count;
+  }
+  return count;
+}
+
+void MenuFunctions::beginAttackPlan(const char* name, uint8_t scan_mode,
+                                    uint16_t color, AttackTargetKind target_kind) {
+  attack_plan_name = name;
+  attack_plan_scope = "";
+  attack_plan_scan_mode = scan_mode;
+  attack_plan_color = color;
+  attack_target_kind = target_kind;
+  attack_target_mode = AttackTargetMode::NONE;
+
+  if (target_kind == AttackTargetKind::DEAUTH_SCOPE ||
+      target_kind == AttackTargetKind::STATION_SCOPE) {
+    extern LinkedList<AccessPoint>* access_points;
+    for (int i = 0; i < access_points->size(); ++i) {
+      AccessPoint ap = access_points->get(i);
+      ap.attack_scope = ap.selected
+          ? (target_kind == AttackTargetKind::DEAUTH_SCOPE
+              ? ATTACK_AP_SCOPE_BROADCAST : ATTACK_AP_SCOPE_ALL_STATIONS)
+          : ATTACK_AP_SCOPE_NONE;
+      access_points->set(i, ap);
+    }
+    buildAttackStationApPicker();
+  } else if (target_kind == AttackTargetKind::ACCESS_POINTS) {
+    buildAttackApPicker();
+  } else if (target_kind == AttackTargetKind::SSIDS) {
+    buildAttackSsidPicker();
+  } else {
+    buildAttackReviewMenu();
+  }
+}
+
+void MenuFunctions::buildAttackModeMenu() {
+  attackModeMenu.list->clear();
+  attackModeMenu.parentMenu = &attackTargetMenu;
+  this->addNodes(&attackModeMenu, text09, TFTLIGHTGREY, 0, [this]() {
+    buildAttackStationApPicker();
+  });
+
+  if (attack_target_kind == AttackTargetKind::DEAUTH_SCOPE) {
+    this->addNodes(&attackModeMenu, "Broadcast", TFTRED, DEAUTH_SNIFF, [this]() {
+      attack_target_mode = AttackTargetMode::BROADCAST;
+      attack_plan_scan_mode = WIFI_ATTACK_DEAUTH;
+      wifi_scan_obj.dst_mac = "ff:ff:ff:ff:ff:ff";
+      clearAttackStationsForAp(attack_active_ap_index);
+      setAttackApScope(attack_active_ap_index, attack_target_mode);
+      buildAttackReviewMenu();
+    });
+  }
+
+  this->addNodes(&attackModeMenu, "All Stations", TFTORANGE, DEAUTH_SNIFF, [this]() {
+    attack_target_mode = AttackTargetMode::ALL_STATIONS;
+    if (attack_target_kind == AttackTargetKind::DEAUTH_SCOPE)
+      attack_plan_scan_mode = WIFI_ATTACK_DEAUTH;
+    clearAttackStationsForAp(attack_active_ap_index);
+    setAttackApScope(attack_active_ap_index, attack_target_mode);
+    buildAttackReviewMenu();
+  });
+
+  this->addNodes(&attackModeMenu, "Pick Stations", TFTCYAN, KEYBOARD_ICO, [this]() {
+    attack_target_mode = AttackTargetMode::PICK_STATIONS;
+    if (attack_target_kind == AttackTargetKind::DEAUTH_SCOPE)
+      attack_plan_scan_mode = WIFI_ATTACK_DEAUTH;
+    setAttackApScope(attack_active_ap_index, attack_target_mode);
+    buildAttackStationPicker(attack_active_ap_index);
+  });
+  extern LinkedList<AccessPoint>* access_points;
+  if (attack_active_ap_index < access_points->size() &&
+      access_points->get(attack_active_ap_index).attack_scope != ATTACK_AP_SCOPE_NONE) {
+    this->addNodes(&attackModeMenu, "Remove from Profile", TFTYELLOW, CLEAR_ICO, [this]() {
+      clearAttackStationsForAp(attack_active_ap_index);
+      setAttackApScope(attack_active_ap_index, AttackTargetMode::NONE);
+      buildAttackStationApPicker();
+    });
+  }
+  this->changeMenu(&attackModeMenu, true);
+}
+
+void MenuFunctions::buildAttackApPicker() {
+  extern LinkedList<AccessPoint>* access_points;
+  attackTargetMenu.list->clear();
+  attackTargetMenu.parentMenu = (attack_target_mode == AttackTargetMode::BROADCAST)
+      ? &attackModeMenu : &wifiAttackMenu;
+  this->addNodes(&attackTargetMenu, text09, TFTLIGHTGREY, 0, [this]() {
+    this->changeMenu(attackTargetMenu.parentMenu, true);
+  });
+  this->addNodes(&attackTargetMenu, "Review / Continue", TFTGREEN, ATTACKS, [this]() {
+    buildAttackReviewMenu();
+  });
+  this->addNodes(&attackTargetMenu, "Select All", TFTGREEN, KEYBOARD_ICO, [this]() {
+    extern LinkedList<AccessPoint>* access_points;
+    for (int i = 0; i < access_points->size(); ++i) {
+      AccessPoint ap = access_points->get(i); ap.selected = true; access_points->set(i, ap);
+    }
+    buildAttackApPicker();
+  });
+  this->addNodes(&attackTargetMenu, "Clear All", TFTYELLOW, CLEAR_ICO, [this]() {
+    extern LinkedList<AccessPoint>* access_points;
+    for (int i = 0; i < access_points->size(); ++i) {
+      AccessPoint ap = access_points->get(i); ap.selected = false; access_points->set(i, ap);
+    }
+    buildAttackApPicker();
+  });
+  if (access_points->size() == 0)
+    this->addNodes(&attackTargetMenu, "No APs - run AP scan", TFTORANGE, 255, []() {});
+  for (int i = 0; i < access_points->size(); ++i) {
+    const String label = access_points->get(i).essid.length()
+        ? screenName(access_points->get(i).essid)
+        : screenMac(macToString(access_points->get(i).bssid));
+    this->addNodes(&attackTargetMenu, label.c_str(), TFTCYAN, 255, [this, i]() {
+      extern LinkedList<AccessPoint>* access_points;
+      AccessPoint ap = access_points->get(i); ap.selected = !ap.selected; access_points->set(i, ap);
+      buildAttackApPicker();
+    }, access_points->get(i).selected);
+  }
+  this->changeMenu(&attackTargetMenu, true);
+}
+
+void MenuFunctions::buildAttackStationApPicker() {
+  extern LinkedList<AccessPoint>* access_points;
+  attackTargetMenu.list->clear();
+  attackTargetMenu.parentMenu = &wifiAttackMenu;
+  this->addNodes(&attackTargetMenu, text09, TFTLIGHTGREY, 0, [this]() {
+    this->changeMenu(&wifiAttackMenu, true);
+  });
+  this->addNodes(&attackTargetMenu, "Review / Continue", TFTGREEN, ATTACKS, [this]() {
+    buildAttackReviewMenu();
+  });
+  this->addNodes(&attackTargetMenu, "Clear Profile", TFTYELLOW, CLEAR_ICO, [this]() {
+    clearAttackStationSelections();
+    extern LinkedList<AccessPoint>* access_points;
+    for (int i = 0; i < access_points->size(); ++i)
+      setAttackApScope(i, AttackTargetMode::NONE);
+    buildAttackStationApPicker();
+  });
+  if (access_points->size() == 0)
+    this->addNodes(&attackTargetMenu, "No APs - run AP/STA scan", TFTORANGE, 255, []() {});
+  for (int i = 0; i < access_points->size(); ++i) {
+    String label = screenName(access_points->get(i).essid) + " [" +
+                   String(access_points->get(i).stations ? access_points->get(i).stations->size() : 0) + "]";
+    this->addNodes(&attackTargetMenu, label.c_str(), TFTCYAN, 255, [this, i]() {
+      attack_active_ap_index = i;
+      attack_target_mode = static_cast<AttackTargetMode>(access_points->get(i).attack_scope);
+      buildAttackModeMenu();
+    }, access_points->get(i).attack_scope != ATTACK_AP_SCOPE_NONE);
+  }
+  this->changeMenu(&attackTargetMenu, true);
+}
+
+void MenuFunctions::buildAttackStationPicker(uint16_t ap_index) {
+  extern LinkedList<AccessPoint>* access_points;
+  extern LinkedList<Station>* stations;
+  attackStationMenu.list->clear();
+  attackStationMenu.parentMenu = &attackTargetMenu;
+  this->addNodes(&attackStationMenu, text09, TFTLIGHTGREY, 0, [this]() {
+    buildAttackStationApPicker();
+  });
+  this->addNodes(&attackStationMenu, "Review / Continue", TFTGREEN, ATTACKS, [this]() {
+    buildAttackReviewMenu();
+  });
+  this->addNodes(&attackStationMenu, "Add Another AP", TFTGREEN, WIFI, [this]() {
+    buildAttackStationApPicker();
+  });
+  if (ap_index >= access_points->size() || !access_points->get(ap_index).stations) {
+    this->addNodes(&attackStationMenu, "No stations", TFTORANGE, 255, []() {});
+    this->changeMenu(&attackStationMenu, true);
+    return;
+  }
+  AccessPoint ap = access_points->get(ap_index);
+  this->addNodes(&attackStationMenu, "Select AP Stations", TFTGREEN, KEYBOARD_ICO, [this, ap_index]() {
+    extern LinkedList<AccessPoint>* access_points;
+    AccessPoint ap = access_points->get(ap_index);
+    for (int i = 0; i < ap.stations->size(); ++i)
+      wifi_scan_obj.setStationSelected(ap.stations->get(i), true);
+    buildAttackStationPicker(ap_index);
+  });
+  this->addNodes(&attackStationMenu, "Clear AP Stations", TFTYELLOW, CLEAR_ICO, [this, ap_index]() {
+    clearAttackStationsForAp(ap_index);
+    buildAttackStationPicker(ap_index);
+  });
+  for (int i = 0; i < ap.stations->size(); ++i) {
+    const int station_index = ap.stations->get(i);
+    if (station_index < 0 || station_index >= stations->size()) continue;
+    const String label = screenMac(macToString(stations->get(station_index))) + " via " + screenName(ap.essid);
+    this->addNodes(&attackStationMenu, label.c_str(), TFTCYAN, 255, [this, ap_index, station_index]() {
+      extern LinkedList<Station>* stations;
+      wifi_scan_obj.setStationSelected(station_index, !stations->get(station_index).selected);
+      buildAttackStationPicker(ap_index);
+    }, stations->get(station_index).selected);
+  }
+  this->changeMenu(&attackStationMenu, true);
+}
+
+void MenuFunctions::buildAttackSsidPicker() {
+  extern LinkedList<ssid>* ssids;
+  attackTargetMenu.list->clear();
+  attackTargetMenu.parentMenu = &wifiAttackMenu;
+  this->addNodes(&attackTargetMenu, text09, TFTLIGHTGREY, 0, [this]() {
+    this->changeMenu(&wifiAttackMenu, true);
+  });
+  this->addNodes(&attackTargetMenu, "Review / Continue", TFTGREEN, ATTACKS, [this]() {
+    buildAttackReviewMenu();
+  });
+  this->addNodes(&attackTargetMenu, "Select All", TFTGREEN, KEYBOARD_ICO, [this]() {
+    extern LinkedList<ssid>* ssids;
+    for (int i = 0; i < ssids->size(); ++i) { ssid item = ssids->get(i); item.selected = true; ssids->set(i, item); }
+    buildAttackSsidPicker();
+  });
+  this->addNodes(&attackTargetMenu, "Clear All", TFTYELLOW, CLEAR_ICO, [this]() {
+    extern LinkedList<ssid>* ssids;
+    for (int i = 0; i < ssids->size(); ++i) { ssid item = ssids->get(i); item.selected = false; ssids->set(i, item); }
+    buildAttackSsidPicker();
+  });
+  if (ssids->size() == 0)
+    this->addNodes(&attackTargetMenu, "No saved SSIDs", TFTORANGE, 255, []() {});
+  for (int i = 0; i < ssids->size(); ++i) {
+    const String label = screenName(ssids->get(i).essid);
+    this->addNodes(&attackTargetMenu, label.c_str(), TFTCYAN, 255, [this, i]() {
+      extern LinkedList<ssid>* ssids;
+      ssid item = ssids->get(i); item.selected = !item.selected; ssids->set(i, item);
+      buildAttackSsidPicker();
+    }, ssids->get(i).selected);
+  }
+  this->changeMenu(&attackTargetMenu, true);
+}
+
+void MenuFunctions::buildAttackReviewMenu() {
+  attackReviewMenu.list->clear();
+  attackReviewMenu.parentMenu = &wifiAttackMenu;
+  this->addNodes(&attackReviewMenu, text09, TFTLIGHTGREY, 0, [this]() {
+    if (attack_target_kind == AttackTargetKind::DEAUTH_SCOPE ||
+        attack_target_kind == AttackTargetKind::STATION_SCOPE)
+      buildAttackStationApPicker();
+    else if (attack_target_kind == AttackTargetKind::EVIL_PORTAL)
+      this->changeMenu(&evilPortalMenu, true);
+    else if (attack_target_kind == AttackTargetKind::KARMA)
+      this->changeMenu(&selectProbeSSIDsMenu, true);
+    else if (attack_target_kind == AttackTargetKind::ACCESS_POINTS)
+      buildAttackApPicker();
+    else if (attack_target_kind == AttackTargetKind::SSIDS)
+      buildAttackSsidPicker();
+    else
+      this->changeMenu(&wifiAttackMenu, true);
+  });
+  const String attack_line = "Attack: " + attack_plan_name;
+  this->addNodes(&attackReviewMenu, attack_line.c_str(), TFTCYAN, 255, []() {});
+
+  bool valid = true;
+  String scope_line = "Scope: Targetless";
+  if (attack_target_kind == AttackTargetKind::DEAUTH_SCOPE ||
+      attack_target_kind == AttackTargetKind::STATION_SCOPE) {
+    extern LinkedList<AccessPoint>* access_points;
+    scope_line = "Profile: " + String(attackApProfileCount()) + " AP(s)";
+    valid = attackApProfileCount() > 0;
+    for (int i = 0; i < access_points->size(); ++i) {
+      const AccessPoint ap = access_points->get(i);
+      if (ap.attack_scope == ATTACK_AP_SCOPE_NONE) continue;
+      String line = screenName(ap.essid) + ": ";
+      if (ap.attack_scope == ATTACK_AP_SCOPE_BROADCAST)
+        line += "Broadcast";
+      else if (ap.attack_scope == ATTACK_AP_SCOPE_ALL_STATIONS) {
+        line += "All ";
+        line += String(ap.stations ? ap.stations->size() : 0);
+        if (!ap.stations || ap.stations->size() == 0) valid = false;
+      } else {
+        const int picked = selectedAttackStationCount(i);
+        line += "Picked ";
+        line += String(picked);
+        if (picked == 0) valid = false;
+      }
+      this->addNodes(&attackReviewMenu, line.c_str(), valid ? TFTGREEN : TFTORANGE, 255, []() {});
+    }
+    this->addNodes(&attackReviewMenu, "Add Another AP", TFTGREEN, WIFI, [this]() {
+      buildAttackStationApPicker();
+    });
+  } else if (attack_target_kind == AttackTargetKind::ACCESS_POINTS) {
+    scope_line = "Access Points: " + String(selectedAttackApCount());
+    valid = selectedAttackApCount() > 0;
+    this->addNodes(&attackReviewMenu, "Add Another AP", TFTGREEN, WIFI, [this]() {
+      buildAttackApPicker();
+    });
+  } else if (attack_target_kind == AttackTargetKind::SSIDS) {
+    scope_line = "SSIDs: " + String(selectedAttackSsidCount());
+    valid = selectedAttackSsidCount() > 0;
+  } else if (attack_target_kind == AttackTargetKind::EVIL_PORTAL ||
+             attack_target_kind == AttackTargetKind::KARMA) {
+    scope_line = "Portal: " + screenName(attack_plan_scope);
+    valid = attack_plan_scope.length() > 0;
+  }
+  this->addNodes(&attackReviewMenu, scope_line.c_str(), valid ? TFTGREEN : TFTRED, 255, []() {});
+  if (valid) {
+    this->addNodes(&attackReviewMenu, "Start Attack", TFTRED, ATTACKS, [this]() {
+      startAttackPlan();
+    });
+  } else {
+    this->addNodes(&attackReviewMenu, "Select targets first", TFTORANGE, 255, []() {});
+  }
+  this->changeMenu(&attackReviewMenu, true);
+}
+
+void MenuFunctions::startAttackPlan() {
+  wifi_scan_obj.guided_attack_profile =
+      attack_target_kind == AttackTargetKind::DEAUTH_SCOPE ||
+      attack_target_kind == AttackTargetKind::STATION_SCOPE;
+  display_obj.clearScreen();
+  this->drawStatusBar();
+  wifi_scan_obj.StartScan(attack_plan_scan_mode, attack_plan_color);
+  if (attack_target_kind == AttackTargetKind::EVIL_PORTAL ||
+      attack_target_kind == AttackTargetKind::KARMA)
+    wifi_scan_obj.setMac();
+}
+
 void MenuFunctions::buildLazyMenu(Menu* menu)
 {
   if (!menu || menu->buildKind == MenuBuildKind::EAGER)
@@ -4902,31 +5377,33 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
         this->changeMenu(wifiAttackMenu.parentMenu, true);
       });
       this->addNodes(menu, text_table1[50], TFTRED, BEACON_LIST, [this]() {
-        display_obj.clearScreen();
-        this->drawStatusBar();
-        wifi_scan_obj.StartScan(WIFI_ATTACK_BEACON_LIST, TFT_RED);
+        beginAttackPlan(text_table1[50], WIFI_ATTACK_BEACON_LIST, TFT_RED,
+                        AttackTargetKind::SSIDS);
       });
       this->addNodes(menu, text_table1[51], TFTORANGE, BEACON_SPAM, [this]() {
-        display_obj.clearScreen();
-        this->drawStatusBar();
-        wifi_scan_obj.StartScan(WIFI_ATTACK_BEACON_SPAM, TFT_ORANGE);
+        beginAttackPlan(text_table1[51], WIFI_ATTACK_BEACON_SPAM, TFT_ORANGE,
+                        AttackTargetKind::NONE);
       });
       this->addNodes(menu, text1_67, TFTCYAN, FUNNY_BEACON, [this]() {
-        display_obj.clearScreen();
-        this->drawStatusBar();
-        wifi_scan_obj.StartScan(WIFI_ATTACK_FUNNY_BEACON, TFT_CYAN);
+        beginAttackPlan(text1_67, WIFI_ATTACK_FUNNY_BEACON, TFT_CYAN,
+                        AttackTargetKind::NONE);
       });
       this->addNodes(menu, text_table1[52], TFTYELLOW, RICK_ROLL, [this]() {
-        display_obj.clearScreen();
-        this->drawStatusBar();
-        wifi_scan_obj.StartScan(WIFI_ATTACK_RICK_ROLL, TFT_YELLOW);
+        beginAttackPlan(text_table1[52], WIFI_ATTACK_RICK_ROLL, TFT_YELLOW,
+                        AttackTargetKind::NONE);
       });
       this->addNodes(menu, text_table1[53], TFTRED, PROBE_SNIFF, [this]() {
-        display_obj.clearScreen();
-        this->drawStatusBar();
-        wifi_scan_obj.StartScan(WIFI_ATTACK_AUTH, TFT_RED);
+        beginAttackPlan(text_table1[53], WIFI_ATTACK_AUTH, TFT_RED,
+                        AttackTargetKind::ACCESS_POINTS);
       });
       this->addNodes(menu, "Evil Portal", TFTORANGE, BEACON_SNIFF, [this]() {
+        attack_plan_name = "Evil Portal";
+        attack_plan_scope = "";
+        attack_plan_scan_mode = WIFI_SCAN_EVIL_PORTAL;
+        attack_plan_color = TFT_ORANGE;
+        attack_target_kind = AttackTargetKind::EVIL_PORTAL;
+        attack_target_mode = AttackTargetMode::NONE;
+        clearAttackApSelections();
         wifiAPMenu.list->clear();
         ssidsMenu.list->clear();
         wifiAPMenu.parentMenu = &evilPortalMenu;
@@ -4940,15 +5417,14 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
         for (int i = 0; i < access_points->size(); i++) {
           const String label = screenName(access_points->get(i).essid);
           this->addNodes(&wifiAPMenu, label.c_str(), TFTCYAN, 255, [this, i]() {
+            clearAttackApSelections();
             if (evil_portal_obj.setAP(access_points->get(i).essid)) {
               AccessPoint new_ap = access_points->get(i);
               new_ap.selected = true;
               access_points->set(i, new_ap);
               evil_portal_obj.ap_index = i;
-              display_obj.clearScreen();
-              this->drawStatusBar();
-              wifi_scan_obj.StartScan(WIFI_SCAN_EVIL_PORTAL, TFT_ORANGE);
-              wifi_scan_obj.setMac();
+              attack_plan_scope = access_points->get(i).essid;
+              buildAttackReviewMenu();
             }
             else
               this->changeMenu(&evilPortalMenu, true);
@@ -4957,11 +5433,10 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
         for (int i = 0; i < ssids->size(); i++) {
           const String label = screenName(ssids->get(i).essid);
           this->addNodes(&ssidsMenu, label.c_str(), TFTCYAN, 255, [this, i]() {
+            clearAttackApSelections();
             if (evil_portal_obj.setAP(ssids->get(i).essid)) {
-              display_obj.clearScreen();
-              this->drawStatusBar();
-              wifi_scan_obj.StartScan(WIFI_SCAN_EVIL_PORTAL, TFT_ORANGE);
-              wifi_scan_obj.setMac();
+              attack_plan_scope = ssids->get(i).essid;
+              buildAttackReviewMenu();
             }
             else
               this->changeMenu(&evilPortalMenu, true);
@@ -4970,21 +5445,21 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
         this->changeMenu(&evilPortalMenu, true);
       });
       this->addNodes(menu, text_table1[54], TFTRED, DEAUTH_SNIFF, [this]() {
-        display_obj.clearScreen();
-        this->drawStatusBar();
-        wifi_scan_obj.StartScan(WIFI_ATTACK_DEAUTH, TFT_RED);
+        beginAttackPlan("Deauth", WIFI_ATTACK_DEAUTH, TFT_RED,
+                        AttackTargetKind::DEAUTH_SCOPE);
       });
       this->addNodes(menu, text_table1[57], TFTMAGENTA, BEACON_LIST, [this]() {
-        display_obj.clearScreen();
-        this->drawStatusBar();
-        wifi_scan_obj.StartScan(WIFI_ATTACK_AP_SPAM, TFT_MAGENTA);
-      });
-      this->addNodes(menu, text_table1[62], TFTRED, DEAUTH_SNIFF, [this]() {
-        display_obj.clearScreen();
-        this->drawStatusBar();
-        wifi_scan_obj.StartScan(WIFI_ATTACK_DEAUTH_TARGETED, TFT_ORANGE);
+        beginAttackPlan(text_table1[57], WIFI_ATTACK_AP_SPAM, TFT_MAGENTA,
+                        AttackTargetKind::ACCESS_POINTS);
       });
       this->addNodes(menu, "Karma", TFTORANGE, KEYBOARD_ICO, [this]() {
+        attack_plan_name = "Karma";
+        attack_plan_scope = "";
+        attack_plan_scan_mode = WIFI_SCAN_EVIL_PORTAL;
+        attack_plan_color = TFT_ORANGE;
+        attack_target_kind = AttackTargetKind::KARMA;
+        attack_target_mode = AttackTargetMode::NONE;
+        clearAttackApSelections();
         selectProbeSSIDsMenu.list->clear();
         this->addNodes(&selectProbeSSIDsMenu, text09, TFTLIGHTGREY, 0, [this]() {
           this->changeMenu(&wifiAttackMenu, true);
@@ -4992,11 +5467,10 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
         for (int i = 0; i < probe_req_ssids->size(); i++) {
           const String label = screenName(probe_req_ssids->get(i).essid);
           this->addNodes(&selectProbeSSIDsMenu, label.c_str(), TFTCYAN, 255, [this, i]() {
+            clearAttackApSelections();
             if (evil_portal_obj.setAP(probe_req_ssids->get(i).essid)) {
-              display_obj.clearScreen();
-              this->drawStatusBar();
-              wifi_scan_obj.StartScan(WIFI_SCAN_EVIL_PORTAL, TFT_ORANGE);
-              wifi_scan_obj.setMac();
+              attack_plan_scope = probe_req_ssids->get(i).essid;
+              buildAttackReviewMenu();
             }
             else
               this->changeMenu(&wifiAttackMenu, true);
@@ -5005,39 +5479,24 @@ void MenuFunctions::buildLazyMenu(Menu* menu)
         this->changeMenu(&selectProbeSSIDsMenu, true);
       });
       this->addNodes(menu, "Bad Msg", TFTRED, DEAUTH_SNIFF, [this]() {
-        display_obj.clearScreen();
-        this->drawStatusBar();
-        wifi_scan_obj.StartScan(WIFI_ATTACK_BAD_MSG, TFT_RED);
-      });
-      this->addNodes(menu, "Bad Msg Targeted", TFTYELLOW, DEAUTH_SNIFF, [this]() {
-        display_obj.clearScreen();
-        this->drawStatusBar();
-        wifi_scan_obj.StartScan(WIFI_ATTACK_BAD_MSG_TARGETED, TFT_YELLOW);
+        beginAttackPlan("Bad Msg", WIFI_ATTACK_BAD_MSG_TARGETED, TFT_RED,
+                        AttackTargetKind::STATION_SCOPE);
       });
       this->addNodes(menu, "Assoc Sleep", TFTRED, DEAUTH_SNIFF, [this]() {
-        display_obj.clearScreen();
-        this->drawStatusBar();
-        wifi_scan_obj.StartScan(WIFI_ATTACK_SLEEP, TFT_RED);
-      });
-      this->addNodes(menu, "Assoc Sleep Targ", TFTMAGENTA, DEAUTH_SNIFF, [this]() {
-        display_obj.clearScreen();
-        this->drawStatusBar();
-        wifi_scan_obj.StartScan(WIFI_ATTACK_SLEEP_TARGETED, TFT_MAGENTA);
+        beginAttackPlan("Assoc Sleep", WIFI_ATTACK_SLEEP_TARGETED, TFT_MAGENTA,
+                        AttackTargetKind::STATION_SCOPE);
       });
       this->addNodes(menu, "SAE Commit Flood", TFTLIME, EAPOL, [this]() {
-        display_obj.clearScreen();
-        this->drawStatusBar();
-        wifi_scan_obj.StartScan(WIFI_ATTACK_SAE_COMMIT, TFT_GREEN);
+        beginAttackPlan("SAE Commit Flood", WIFI_ATTACK_SAE_COMMIT, TFT_GREEN,
+                        AttackTargetKind::ACCESS_POINTS);
       });
       this->addNodes(menu, "Channel Switch", TFTORANGE, BEACON_LIST, [this]() {
-        display_obj.clearScreen();
-        this->drawStatusBar();
-        wifi_scan_obj.StartScan(WIFI_ATTACK_CSA, TFT_GREEN);
+        beginAttackPlan("Channel Switch", WIFI_ATTACK_CSA, TFT_GREEN,
+                        AttackTargetKind::ACCESS_POINTS);
       });
       this->addNodes(menu, "Quiet Time", TFTRED, BEACON_LIST, [this]() {
-        display_obj.clearScreen();
-        this->drawStatusBar();
-        wifi_scan_obj.StartScan(WIFI_ATTACK_QUIET, TFT_GREEN);
+        beginAttackPlan("Quiet Time", WIFI_ATTACK_QUIET, TFT_GREEN,
+                        AttackTargetKind::ACCESS_POINTS);
       });
       break;
 
@@ -5636,6 +6095,12 @@ void MenuFunctions::displayCurrentMenu(int start_index)
     {
       if (!current_menu || !current_menu->list || i >= current_menu->list->size())
         continue;
+      #ifdef HAS_DIRECT_UPLOAD
+        if (current_menu == &wardriveStatsDetailMenu) {
+          drawWardriveStatsRow(i - start_index, i, current_menu->selected == i);
+          continue;
+        }
+      #endif
       uint16_t color = this->getColor(current_menu->list->get(i).color);
       #ifdef HAS_FULL_SCREEN
         bool is_setting_node = (current_menu->list->get(i).icon == SETTINGS && current_menu->list->get(i).color == TFTLIGHTGREY);
@@ -5702,7 +6167,10 @@ void MenuFunctions::displayCurrentMenu(int start_index)
     uint8_t level = getBrightnessLevel();
 
     // LEDC write compatibility (2.x vs 3.x board package)
-    #if ESP_ARDUINO_VERSION_MAJOR >= 3
+    #if defined(MARAUDER_WS_C5_35)
+      // Backlight is the I/O expander's PWM register, not a GPIO.
+      #define BL_PREVIEW(duty) ws_exio_write(WS_EXIO_PWM_REG, (duty))
+    #elif ESP_ARDUINO_VERSION_MAJOR >= 3
       #define BL_PREVIEW(duty) ledcWrite(TFT_BL, (duty))
     #else
       #define BL_PREVIEW(duty) ledcWrite(0, (duty))
