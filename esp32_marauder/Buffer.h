@@ -26,6 +26,8 @@ class Buffer {
     void append(String log);
     void save();
     String getFileName();
+    bool isLoggingToStorage() const { return fs && writing && !storageError; }
+    bool hasStorageError() const { return storageError; }
     void setDirectory(const char* path);
   private:
     void createFile(const char* name, bool is_pcap, bool is_gpx = false);
@@ -37,8 +39,7 @@ class Buffer {
     void write(uint16_t n);
     void write(const uint8_t* buf, uint32_t len);
     bool writeUnlocked(const uint8_t* buf, uint32_t len);
-    void saveFs();
-    void saveSerial();
+    bool saveSerial(const uint8_t* data, uint32_t len);
 
     uint8_t* bufA;
     uint8_t* bufB;
@@ -56,6 +57,7 @@ class Buffer {
     File file;
     fs::FS* fs;
     bool serial;
+    bool storageError = false;
 };
 
 #endif

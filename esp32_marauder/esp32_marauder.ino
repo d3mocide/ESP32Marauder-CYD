@@ -6,6 +6,9 @@ https://www.online-utility.org/image/convert/to/XBM
 */
 
 #include "configs.h"
+#ifdef MARAUDER_WS_C5_35
+  #include "ws_c5_exio.h"  // backlight PWM lives on the I/O expander
+#endif
 
 #ifndef HAS_SCREEN
   #define MenuFunctions_h
@@ -177,6 +180,8 @@ const String PROGMEM version_number = MARAUDER_VERSION;
 #ifdef HAS_NEOPIXEL_LED
   #ifdef MARAUDER_POOM
     PoomWs2812 strip(Pixels, PIN);
+  #elif defined(MARAUDER_C5)
+    Ws2812c2020V6 strip(Pixels, PIN);
   #else
     Adafruit_NeoPixel strip = Adafruit_NeoPixel(Pixels, PIN, NEO_GRB + NEO_KHZ800);
   #endif
@@ -194,12 +199,20 @@ uint32_t currentTime  = 0;
   const uint8_t BL_NUM_LEVELS = 10;
   uint8_t bl_level_idx = 9; // default full brightness
   Preferences bl_prefs;
+  #ifdef MARAUDER_WS_C5_35
+    bool ws_backlight_bus_ready = false;
+  #endif
 #endif
 
 // Helper macros for LEDC API compatibility (2.x vs 3.x board package)
 #ifdef HAS_SCREEN
   #ifndef HAS_MINI_SCREEN
-    #if ESP_ARDUINO_VERSION_MAJOR >= 3
+    #if defined(MARAUDER_WS_C5_35)
+      // Backlight is the I/O expander's PWM register (0x24 reg 0x05), not a GPIO
+      // (TFT_BL is -1 on this board).
+      #define BL_SETUP()       do {} while (0)
+      #define BL_SET(duty)     do { if (ws_backlight_bus_ready) ws_exio_write(WS_EXIO_PWM_REG, (duty)); } while (0)
+    #elif ESP_ARDUINO_VERSION_MAJOR >= 3
       #define BL_SETUP()       ledcAttach(TFT_BL, BL_FREQ, BL_RESOLUTION)
       #define BL_SET(duty)     ledcWrite(TFT_BL, (duty))
     #else
@@ -330,9 +343,6 @@ void setup()
     digitalWrite(ACT_LED_PIN, LOW);
   #endif
 
-  while(!Serial)
-    delay(10);
-
   #ifdef HAS_C5_SD
     sharedSPI.begin(SD_SCK, SD_MISO, SD_MOSI);
     delay(100);
@@ -343,7 +353,7 @@ void setup()
     digitalWrite(POWER_HOLD_PIN, HIGH);
   #endif
   
-  #if defined(HAS_SCREEN) && !defined(MARAUDER_POOM) && !defined(MARAUDER_M5STACK_CORE2_AWS)
+  #if defined(HAS_SCREEN) && !defined(MARAUDER_POOM) && !defined(MARAUDER_M5STACK_CORE2_AWS) && !defined(MARAUDER_WS_C5_35)
     pinMode(TFT_BL, OUTPUT);
   #endif
 
@@ -371,11 +381,6 @@ void setup()
 
     delay(10);
   #endif
-
-  //Serial.begin(115200);
-
-  //while(!Serial)
-  //  delay(10);
 
   Serial.println("ESP-IDF version is: " + String(esp_get_idf_version()));
 
@@ -410,6 +415,14 @@ void setup()
   #endif
 
 
+  #ifdef MARAUDER_WS_C5_35
+    // Keep the expander backlight off until the splash is on the glass. Enabling
+    // it earlier lets brightnessInit() light the panel while it still shows its
+    // own memory (static after power-on, the previous picture after reset). The
+    // glass lags panel memory by a few frames, hence the short wait.
+    delay(150);
+    ws_backlight_bus_ready = true;
+  #endif
   backlightOn(); // Need this
 
   #ifdef HAS_SCREEN

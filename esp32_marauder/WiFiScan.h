@@ -9,6 +9,8 @@
 #include "IBeacon.h"
 #include "RemoteIdDecoder.h"
 #include "WigleFormat.h"
+#include "BeaconFrame.h"
+#include "BlerpVerdict.h"
 
 #include <ArduinoJson.h>
 #include <algorithm>
@@ -182,8 +184,14 @@
 #define REMOTE_ID_SCAN_ALL 87
 #define REMOTE_ID_SCAN_TARGET 88
 #define WIFI_SCAN_CSI_MOTION 89
+#define BT_ATTACK_BLERP_CHECK 90
 
 #define WIFI_ATTACK_FUNNY_BEACON 99 
+
+#define ATTACK_AP_SCOPE_NONE 0
+#define ATTACK_AP_SCOPE_BROADCAST 1
+#define ATTACK_AP_SCOPE_ALL_STATIONS 2
+#define ATTACK_AP_SCOPE_PICK_STATIONS 3
 
 #define BASE_MULTIPLIER 4
 
@@ -374,6 +382,7 @@ struct BleDevice {
   int      rssi     = -128;
   uint32_t last_seen_ms = 0;
   bool     is_ibeacon = false;
+  marauder::BlerpRiskLevel blerp_level = marauder::BlerpRiskLevel::UNTESTED;
   marauder::IBeaconPayload ibeacon;
 };
 
@@ -390,6 +399,11 @@ enum class MacSortMode : uint8_t {
 class WiFiScan
 {
   private:
+    #ifdef HAS_DIRECT_UPLOAD
+      bool platform_stats_batch = false;
+      uint8_t pending_platform_stats = 0;
+      void refreshPlatformStats(uint8_t service);
+    #endif
 #ifdef HAS_PSRAM
     static constexpr size_t REMOTE_ID_CAPACITY = 24;
 #else
@@ -497,6 +511,19 @@ class WiFiScan
     bool scan_complete = false;
 
     uint8_t wardrive_channel_index = 0;
+    uint16_t wardrive_cycle_counts[178] = {};
+    uint16_t wardrive_display_counts[178] = {};
+    uint16_t wardrive_weight_counts[178] = {};
+    uint8_t wardrive_cycles = 0;
+    bool wardrive_calibration = true;
+    uint32_t wardrive_wifi_24 = 0;
+    uint32_t wardrive_wifi_5 = 0;
+    struct WardriveRecent {
+      char name[23] = {};
+      int16_t rssi = -127;
+      uint8_t kind = 0;
+    } wardrive_recent[5];
+    portMUX_TYPE wardrive_recent_mux = portMUX_INITIALIZER_UNLOCKED;
     GeofenceConfig geofences[MAX_GEOFENCES];
     bool geofence_paused = false;
     uint32_t last_geofence_check = 0;
@@ -504,6 +531,7 @@ class WiFiScan
     bool updateGeofenceState(bool force = false);
     void renderWardriveGeofenceState();
     void drawWardriveGeofenceBadge();
+    void drawWardriveSdBadge();
 
     //int num_beacon = 0; // GREEN
     //int num_probe = 0; // BLUE
@@ -518,6 +546,15 @@ class WiFiScan
     void initWiFi(uint8_t scan_mode);
     uint8_t bluetoothScanTime = 5;
     int packets_sent = 0;
+    marauder::BeaconIdentity random_beacon_identities[marauder::kRandomBeaconIdentityCount] = {};
+    marauder::BeaconIdentity rick_roll_identities[8] = {};
+    marauder::BeaconIdentity funny_beacon_identities[12] = {};
+    uint32_t random_beacon_cycle_started = 0;
+    uint16_t compatibility_beacon_sequence = 0;
+    uint8_t beacon_transmit_channel = 0;
+    bool random_beacon_cycle_ready = false;
+    bool rick_roll_identities_ready = false;
+    bool funny_beacon_identities_ready = false;
     const wifi_promiscuous_filter_t filt = {.filter_mask=WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_DATA};
     #ifdef HAS_BT
       NimBLEScan* pBLEScan;
@@ -781,10 +818,15 @@ class WiFiScan
 
     bool wigleUpload(String filePath);
     bool wdgwarsUpload(String filePath);
-    void writeSidecar(String filePath, String service);
+    bool writeSidecar(String filePath, String service);
     bool sidecarExists(String filePath, String service); 
     #ifdef HAS_SCREEN
       void drawUploadProgress(const char* service, uint8_t percent, bool waiting = false);
+      uint16_t upload_file_index = 1;
+      uint16_t upload_file_total = 1;
+      String upload_file_name;
+      uint8_t upload_drawn_percent = 255;
+      bool upload_drawn_waiting = false;
     #endif
 
     void runFoxHunt(uint32_t currentTime);
@@ -845,6 +887,35 @@ class WiFiScan
     void sendEapolBagMsg1(uint8_t bssid[6], int channel, uint8_t mac[6], uint8_t sec = WIFI_SECURITY_WPA2);
     void sendAssociationSleep(const char* ESSID, uint8_t bssid[6], int channel, uint8_t mac[6]);
     void broadcastRandomSSID(uint32_t currentTime);
+    uint8_t randomVisibleBeaconChannel();
+    void generateBeaconBssid(
+      uint8_t bssid[6],
+      const marauder::BeaconIdentity* existing,
+      size_t existing_count
+    );
+    void populateBeaconIdentity(
+      marauder::BeaconIdentity& identity,
+      const char* essid,
+      uint8_t channel,
+      const uint8_t* bssid = nullptr
+    );
+    void generateRandomBeaconCycle(uint32_t current_time);
+    void generateNamedBeaconSet(
+      marauder::BeaconIdentity* identities,
+      size_t identity_count,
+      const char* const* names
+    );
+    void transmitBeaconIdentity(
+      marauder::BeaconIdentity& identity,
+      uint32_t current_time,
+      uint8_t copies = 2
+    );
+    bool setBeaconTransmitChannel(uint8_t channel);
+    void transmitBeaconSet(
+      marauder::BeaconIdentity* identities,
+      size_t identity_count,
+      uint32_t current_time
+    );
     void broadcastCustomBeacon(uint32_t current_time, ssid custom_ssid, bool for_camera = false);
     void broadcastCustomBeacon(uint32_t current_time, AccessPoint custom_ssid, int scan_mode);
     void broadcastSetSSID(uint32_t current_time, const char* ESSID, uint8_t chan = 0, bool legit = false);
@@ -876,6 +947,7 @@ class WiFiScan
 
 
   public:
+    void recordWardriveDevice(const String& name, int16_t rssi, uint8_t kind);
     struct FoxHuntTarget {
       uint8_t mac[6] = {};
       String name = "";
@@ -921,34 +993,23 @@ class WiFiScan
 
     uint8_t dual_band_channels[DUAL_BAND_CHANNELS] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 96, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165, 169, 173, 177};
 
-    uint8_t oui_list[27][3] = {
-    {0x58, 0x8E, 0x81},
-    {0xCC, 0xCC, 0xCC},
-    {0xEC, 0x1B, 0xBD},
-    {0x90, 0x35, 0xEA},
-    {0x04, 0x0D, 0x84},
-    {0xF0, 0x82, 0xC0},
-    {0x1C, 0x34, 0xF1},
-    {0x38, 0x5B, 0x44},
-    {0x94, 0x34, 0x69},
-    {0xB4, 0xE3, 0xF9},
-    {0x70, 0xC9, 0x4E},
-    {0x3C, 0x91, 0x80},
-    {0xD8, 0xF3, 0xBC},
-    {0x80, 0x30, 0x49},
-    {0x14, 0x5A, 0xFC},
-    {0x74, 0x4C, 0xA1},
-    {0x08, 0x3A, 0x88},
-    {0x9C, 0x2F, 0x9D},
-    {0x94, 0x08, 0x53},
-    {0xE4, 0xAA, 0xEA},
-    {0xF4, 0x6A, 0xDD},
-    {0xF8, 0xA2, 0xD6},
-    {0xE0, 0x0A, 0xF6},
-    {0x00, 0xF4, 0x8D},
-    {0xD0, 0x39, 0x57},
-    {0xE8, 0xD0, 0xFC},
-    {0xB4, 0x1E, 0x52}
+    static constexpr size_t FLOCK_WIFI_OUI_COUNT = 35;
+    uint8_t oui_list[44][3] = {
+      {0xEC, 0x1B, 0xBD}, {0x58, 0x8E, 0x81}, {0x90, 0x35, 0xEA},
+      {0xB4, 0xE3, 0xF9}, {0x04, 0x0D, 0x84}, {0xF0, 0x82, 0xC0},
+      {0x1C, 0x34, 0xF1}, {0x38, 0x5B, 0x44}, {0x94, 0x34, 0x69},
+      {0xD8, 0xF3, 0xBC}, {0x74, 0x4C, 0xA1}, {0x14, 0x5A, 0xFC},
+      {0xE4, 0xAA, 0xEA}, {0x3C, 0x91, 0x80}, {0x80, 0x30, 0x49},
+      {0x08, 0x3A, 0x88}, {0x70, 0xC9, 0x4E}, {0x9C, 0x2F, 0x9D},
+      {0x94, 0x08, 0x53}, {0xB4, 0x1E, 0x52}, {0xD4, 0x11, 0xD6},
+      {0xC0, 0x35, 0x32}, {0xF4, 0x6A, 0xDD}, {0x24, 0xB2, 0xB9},
+      {0x00, 0xF4, 0x8D}, {0xD0, 0x39, 0x57}, {0xE8, 0xD0, 0xFC},
+      {0xB8, 0x1E, 0xA4}, {0x70, 0x08, 0x94}, {0x58, 0x00, 0xE3},
+      {0x5C, 0x93, 0xA2}, {0x64, 0x6E, 0x69}, {0x14, 0xB5, 0xCD},
+      {0xE0, 0x0A, 0xF6}, {0xF8, 0xA2, 0xD6},
+      {0x00, 0x25, 0xDF}, {0x00, 0x09, 0xBC}, {0x00, 0x16, 0xED},
+      {0x3C, 0x71, 0xBF}, {0xA4, 0xCF, 0x12}, {0x94, 0x2A, 0x6F},
+      {0xF4, 0xE2, 0xC6}, {0x48, 0x27, 0xEA}, {0xE0, 0x4F, 0x43}
     };
 
     uint8_t dual_band_channel_index = 0;
@@ -991,14 +1052,6 @@ class WiFiScan
     bool save_pcap = false;
     bool ep_deauth = false;
     bool ble_scanning = false;
-
-    char* flock_ssid[5] = {
-      "flock",
-      "penguin",
-      "pigvision",
-      "fs ext battery",
-      "Flock"
-    };
 
     #ifdef HAS_DUAL_BAND
       uint8_t channel_activity[DUAL_BAND_CHANNELS] = {};
@@ -1101,8 +1154,15 @@ class WiFiScan
     wifi_config_t ap_config;
 
     bool uploadFile(String filePath, bool retry = false, uint8_t upload_type = WIGLE_UPLOAD);
+    #if defined(HAS_DIRECT_UPLOAD) && defined(HAS_SCREEN)
+      void setUploadFileContext(uint16_t index, uint16_t total, const String& name);
+      void showUploadFailure(const char* service, const String& reason);
+      void showUploadSummary(uint16_t succeeded, uint16_t failed, uint16_t total);
+    #endif
     String checkEmptyProbe(String essid);
     bool checkFlockOUI(const uint8_t mac[6]);
+    bool checkFlockWiFiOUI(const uint8_t mac[6]);
+    bool isFlockProbeRequest(const uint8_t* frame, size_t len, const uint8_t mac[6]);
     bool startWiFi(String ssid, String password, bool gui = true);
     bool isFlockCamera(const uint8_t* payload, size_t len, const String& name, String* serial_out);
     int seenBLEDevice(BleDevice ble_device);
@@ -1163,6 +1223,10 @@ class WiFiScan
     bool scanning();
     bool joinWiFi(String ssid, String password, bool gui = true, bool save_credential = true);
     bool joinSavedWiFi(bool gui = true);
+    #ifdef HAS_DIRECT_UPLOAD
+      void beginPlatformStatsBatch();
+      void finishPlatformStatsBatch();
+    #endif
     void reloadGeofences();
     bool isGeofencePaused() const { return geofence_paused; }
     bool hasPendingWifiCredential() const;
@@ -1172,6 +1236,7 @@ class WiFiScan
     void changeChannel(int chan = -1);
     void RunAPInfo(uint16_t index, bool do_display = true);
     void RunInfo();
+    bool setStationSelected(uint16_t index, bool selected);
     void RunSetMac(uint8_t * mac, bool ap = true);
     void RunGenerateRandomMac(bool ap = true);
     void RunGenerateSSIDs(int count = 20);
@@ -1187,6 +1252,7 @@ class WiFiScan
     void RunSetupGPSTracker(uint8_t scan_mode);
     void channelHop(bool filtered = false, bool ranged = false);
     uint8_t currentScanMode = 0;
+    bool guided_attack_profile = false;
     void main(uint32_t currentTime);
     void StartScan(uint8_t scan_mode, uint16_t color = 0);
     void StopScan(uint8_t scan_mode);

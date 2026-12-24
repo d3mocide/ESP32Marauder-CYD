@@ -153,6 +153,23 @@ class MenuFunctions
 {
   private:
 
+    enum class AttackTargetKind : uint8_t {
+      NONE,
+      ACCESS_POINTS,
+      SSIDS,
+      DEAUTH_SCOPE,
+      STATION_SCOPE,
+      EVIL_PORTAL,
+      KARMA,
+    };
+
+    enum class AttackTargetMode : uint8_t {
+      NONE,
+      BROADCAST,
+      ALL_STATIONS,
+      PICK_STATIONS,
+    };
+
     enum class FoxHuntListKind : uint8_t {
       AP_TARGETS,
       APS_WITH_STATIONS,
@@ -189,6 +206,7 @@ class MenuFunctions
 
     void buildWiFiFoxHuntMenu();
     void buildBluetoothFoxHuntMenu();
+    void buildBlerpMenu();
     void buildFoxTargetList(FoxHuntListKind type, int context_ap = -1);
     void buildFoxSortMenu();
     void buildFoxFilterMenu();
@@ -244,6 +262,10 @@ class MenuFunctions
     Menu wifiSnifferMenu;
     Menu wifiScannerMenu;
     Menu wifiAttackMenu;
+    Menu attackModeMenu;
+    Menu attackTargetMenu;
+    Menu attackStationMenu;
+    Menu attackReviewMenu;
     /*#ifdef HAS_GPS
       Menu wardrivingMenu;
     #endif*/
@@ -284,9 +306,16 @@ class MenuFunctions
     Menu foxSortMenu;
     Menu foxFilterMenu;
 
+    Menu blerpMenu;
+
     #ifdef HAS_DIRECT_UPLOAD
       Menu deleteAllMenu;
       Menu uploadAllMenu;
+      Menu wardriveStatsMenu;
+      Menu wardriveStatsDetailMenu;
+      uint8_t wardriveStatsSite = 0;
+      void buildWardriveStatsDetail(uint8_t site);
+      void drawWardriveStatsRow(int row, int index, bool selected);
     #endif
 
     //static void lv_tick_handler();
@@ -294,6 +323,9 @@ class MenuFunctions
     // Menu icons
 
     void buildUploadFileMenu();
+    #ifdef HAS_DIRECT_UPLOAD
+      void runWardriveUpload(uint8_t upload_type, bool batch);
+    #endif
     void setupSDFileList(bool update = false);
     void buildSDFileMenu(bool update = false);
     void buildSavedWifiMenu(bool replace_mode = false);
@@ -330,10 +362,35 @@ class MenuFunctions
     void addNodes(Menu* menu, const char* name, uint8_t color, int place, std::function<void()> callable, bool selected = false);
     void buildLazyMenu(Menu* menu);
     void buildWiFiGeneralMenu();
+    void beginAttackPlan(const char* name, uint8_t scan_mode, uint16_t color,
+                         AttackTargetKind target_kind);
+    void buildAttackModeMenu();
+    void buildAttackApPicker();
+    void buildAttackStationApPicker();
+    void buildAttackStationPicker(uint16_t ap_index);
+    void buildAttackSsidPicker();
+    void buildAttackReviewMenu();
+    void startAttackPlan();
+    void clearAttackApSelections();
+    void clearAttackStationSelections();
+    void clearAttackStationsForAp(uint16_t ap_index);
+    void setAttackApScope(uint16_t ap_index, AttackTargetMode mode);
+    int attackApProfileCount() const;
+    int selectedAttackStationCount(uint16_t ap_index) const;
+    int selectedAttackApCount() const;
+    int selectedAttackStationCount() const;
+    int selectedAttackSsidCount() const;
     #ifdef HAS_BT
       void buildBluetoothAttackMenu();
     #endif
     bool wifi_general_dependents_initialized = false;
+    String attack_plan_name;
+    String attack_plan_scope;
+    uint8_t attack_plan_scan_mode = 0;
+    uint16_t attack_plan_color = TFT_RED;
+    AttackTargetKind attack_target_kind = AttackTargetKind::NONE;
+    AttackTargetMode attack_target_mode = AttackTargetMode::NONE;
+    uint16_t attack_active_ap_index = 0;
     void releaseLazyMenu(Menu* menu);
     Menu* lazy_menu_release_pending = nullptr;
     void battery(bool initial = false);
